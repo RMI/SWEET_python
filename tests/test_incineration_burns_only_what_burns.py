@@ -153,6 +153,14 @@ def test_a_published_share_above_the_burnable_waste_left_is_cut_to_it():
     ) + 1e-9
 
 
+def test_a_published_share_above_all_the_waste_left_is_refused():
+    """London recycles 30%, leaving 70%: a published 71% is refused, as a scenario
+    asking for it is, not cut to the 61.3% left to burn."""
+    row = dict(DST_ROWS["London"], **{"Diversions: Incineration (%)": 71.0})
+    with pytest.raises(CustomError, match=r"71\.0%.*leave only 70\.0%"):
+        _load_published(row)
+
+
 def test_a_published_share_that_fits_is_read_as_it_is():
     city = _load_published(DST_ROWS["London"])
     assert city.baseline_parameters.div_fractions["combustion"].iloc[0] == pytest.approx(0.47)

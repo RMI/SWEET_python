@@ -1026,11 +1026,24 @@ def _published_incineration(waste: dict, shares: dict, mixes: dict) -> float:
     A table built before metal and glass stopped burning can publish a share that
     counts them. The city then burns all the burnable waste left, as `mass_checker_math`
     does for a baseline, so its baseline and a scenario that changes nothing agree.
+
+    Raises CustomError("INVALID_PARAMETERS") for a share above all the waste left,
+    metal and glass included, as `mass_checker_math` does: no reading of the data
+    explains it, so it is refused rather than cut.
     """
     from SWEET_python import dst_allocation
 
     share = float(shares.get("combustion", 0.0) or 0.0)
-    most = dst_allocation.max_incineration(waste, _published_takes(shares, mixes))
+    taken = _published_takes(shares, mixes)
+    left = sum(dst_allocation.left_after(waste, taken).values())
+    if share > left + dst_allocation.ACCEPT_TOLERANCE:
+        raise CustomError(
+            "INVALID_PARAMETERS",
+            f"This city's published incineration share is {share * 100:.1f}% of its "
+            f"waste, but its composting, anaerobic digestion and recycling leave only "
+            f"{left * 100:.1f}%.",
+        )
+    most = dst_allocation.max_incineration(waste, taken)
     return min(share, most) if share > most + dst_allocation.ACCEPT_TOLERANCE else share
 
 
