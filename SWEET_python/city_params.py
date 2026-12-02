@@ -67,8 +67,15 @@ from SWEET_python.constants import (
 #: rows as one per YEAR of a site, rather than the legacy input's one per SOURCE record.
 ROW_YEAR_COLUMN = "row_year"
 
+#: Optional column on a site's dated rows: the gas collection efficiency for every year
+#: without a report of its own, used instead of carrying the nearest report. Climate
+#: TRACE sets it to the average capture a GHGRP site's emissions and metered gas imply,
+#: so the years after its last report take that average, not the last report alone.
+#: Absent or blank, those years carry the nearest report, as before.
+CAPTURE_FILL_COLUMN = "gas_collection_efficiency_fill"
 
-def _carried_series(years, values, years_range):
+
+def _carried_series(years, values, years_range, fill=None):
     """One value per model year from the years a site reported one, or None if none did.
 
     One distinct value is that value in every year. Several make a step series: the
@@ -76,23 +83,32 @@ def _carried_series(years, values, years_range):
     forward until the next report, and the latest forward to the end. Two values in one
     year are averaged first.
 
+    ``fill``, when given, replaces the carrying: each reported year keeps its value, and
+    every other year takes ``fill``. With nothing reported, every year takes ``fill``.
+
     Used for rows that carry their own year (``ROW_YEAR_COLUMN``). The consolidated
-    facility table resolves gas collection efficiency and oxidation once per site today
-    and repeats the value on every year, so this gives a constant; if upstream starts
-    resolving them per year, the series follows the reports with no change here.
+    facility table's ``precise_v1`` strategy resolves gas collection efficiency and
+    oxidation within each year, so a site that reports them yearly gets a series that
+    follows the reports.
     """
     # na_value: a nullable column (Int64, Float64) holds pd.NA, which a plain float
     # conversion refuses.
     years = pd.to_numeric(pd.Series(years, dtype=object), errors="coerce").to_numpy(dtype=float, na_value=np.nan)
     values = pd.to_numeric(pd.Series(values, dtype=object), errors="coerce").to_numpy(dtype=float, na_value=np.nan)
     usable = ~np.isnan(years) & ~np.isnan(values)
+    index = pd.Index(years_range)
+    has_fill = fill is not None and not pd.isna(fill)
     if not usable.any():
-        return None
+        return pd.Series(float(fill), index=index) if has_fill else None
     reported = (
         pd.Series(values[usable], index=years[usable].astype(int))
         .groupby(level=0).mean().sort_index()
     )
-    index = pd.Index(years_range)
+    if has_fill:
+        series = pd.Series(float(fill), index=index)
+        inside = reported.index.intersection(index)
+        series.loc[inside] = reported.loc[inside].to_numpy()
+        return series
     if reported.nunique() == 1:
         return pd.Series(float(reported.iloc[0]), index=index)
     full = reported.reindex(reported.index.union(index)).ffill().bfill()
@@ -283,7 +299,13 @@ def _resolve_gas_capture(flag, site_type, canonical_row, time_series_rows, years
         and 'gas_collection_efficiency' in time_series_rows.columns
     ):
         efficiency = pd.to_numeric(time_series_rows['gas_collection_efficiency'], errors='coerce')
-        carried = _carried_series(time_series_rows[ROW_YEAR_COLUMN], efficiency, years_range)
+        # A caller's value for the years without a report, where it gives one. One per
+        # site; several are averaged.
+        fill = None
+        if CAPTURE_FILL_COLUMN in time_series_rows.columns:
+            given = pd.to_numeric(time_series_rows[CAPTURE_FILL_COLUMN], errors='coerce').dropna()
+            fill = float(given.mean()) if len(given) else None
+        carried = _carried_series(time_series_rows[ROW_YEAR_COLUMN], efficiency, years_range, fill=fill)
         if carried is None and efficiency.notna().any():
             # A measured value on rows with no usable year is still the site's own value.
             # Falling through to the emissions-year rule below would drop it for the

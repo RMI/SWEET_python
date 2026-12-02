@@ -636,7 +636,7 @@ A site captures its reported efficiency, else a default: the remediated value fo
   3. `type-default`: 0.6 at a sanitary landfill, 0.45 at a controlled dump, 0 at a dumpsite, for a site with a capture system.
   4. `none`: zero, when nothing says the site has a system.
 - **Paths:**
-  - `ct-site`: `reported`, `type-default` and `none`; Climate TRACE decides whether a site has a system.
+  - `ct-site`: `reported`, `type-default` and `none`; Climate TRACE decides whether a site has a system, and may give the value for unreported years.
   - `site-tool`: `reported`; left blank, `remediated` for a site upgraded in the scenario, else `type-default`.
   - `adst-site`, `adst-city`: the caller's value, by year where it gives years; none given means 0.
   - `city-model`: 0.6 on the share sent to landfills with capture; the cities table's efficiency is read but never used.
@@ -646,7 +646,7 @@ A site captures its reported efficiency, else a default: the remediated value fo
 - **Better:** Let the city model read each city's reported efficiency.
 - **Value:** `SWEET_python.gas_capture`: `GAS_CAPTURE_EFFICIENCY`, `CONVERTED_DUMP_CAPTURE_EFFICIENCY`, `UPGRADED_CONTROLLED_DUMP_CAPTURE_EFFICIENCY`
 - **Code:** `SWEET_python/city_params.py` (2 places)
-- **Reviewed:** 2026-10-23
+- **Reviewed:** 2026-12-01
 
 ### `flaring-uniform`
 
