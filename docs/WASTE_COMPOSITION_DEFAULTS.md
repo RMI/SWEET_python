@@ -29,6 +29,7 @@ city model takes diversion out twice.
 | Name | What it is | Who reads it |
 |---|---|---|
 | `WASTE_FRACTIONS_COUNTRY` | IPCC 2019 Refinement, Vol.5 Ch.2, Table 2A.2: one row per country (78) | `waste_composition_for()`, every path, today |
+| `WASTE_FRACTIONS_COUNTRY_ADDED` | Countries the IPCC table lacks, from national sources (Kyrgyzstan) | joined to `WASTE_FRACTIONS_COUNTRY`, so read the same way |
 | `WASTE_FRACTION_DEFAULTS` | IPCC 2019 Table 2.3: one row per region | `waste_composition_for()`, when a country has no usable row |
 | `WASTE_FRACTIONS_GENERATED_COUNTRY` | generated mixes, each with a source | nothing yet; `waste_composition_by_basis(iso3, "generated")` |
 | `WASTE_FRACTIONS_DISPOSED_COUNTRY` | disposed mixes, each with a source | nothing yet; `waste_composition_by_basis(iso3, "disposed")` |
@@ -56,6 +57,17 @@ model output, so that is a separate decision (`waste-composition` in
 
 URL (now serves the 2023 printing):
 https://www.ipcc-nggip.iges.or.jp/public/2019rf/pdf/5_Volume5/19R_V5_2_Ch02_Waste_Data.pdf
+
+## Countries the IPCC table lacks
+
+`WASTE_FRACTIONS_COUNTRY_ADDED` holds national mixes for countries with no IPCC row, in the IPCC
+table's order and scale. They join `WASTE_FRACTIONS_COUNTRY` after it is read, so
+`waste_composition_for()` treats them as it treats the IPCC rows, and the IPCC rows stay as printed.
+Each row's source is in `WASTE_FRACTIONS_COUNTRY_ADDED_SOURCES`.
+
+| Country | Source | Notes |
+|---|---|---|
+| Kyrgyzstan | CAREC Institute, for "Empowering Methane Action in the Solid Waste Sector of Kyrgyzstan and Tajikistan" (2026): national composition sent on WasteMAP's data collection form, received 2026-12-02 | Replaces the Central Asia average. The form doesn't say whether the mix is waste generated, collected or landfilled, so it is in neither basis table. No rubber or leather share; paper is 1% and other 35%, as filed. |
 
 ## How rows were filed into the two tables
 

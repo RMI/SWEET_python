@@ -374,9 +374,24 @@ WASTE_FRACTIONS_COUNTRY = {
 #     assert len(fractions) == 11
 #     assert country in lut['country'].values, country
 # #%%
+# Countries the IPCC table lacks, from national sources, in the same order and on the
+# same scale. waste_composition_for() reads them as it reads the IPCC rows; the table
+# above stays as IPCC printed it.
+WASTE_FRACTIONS_COUNTRY_ADDED = {
+    # CAREC Institute, for "Empowering Methane Action in the Solid Waste Sector of
+    # Kyrgyzstan and Tajikistan" (2026): Kyrgyzstan's national waste composition, sent on
+    # WasteMAP's data collection form ("National Waste Composition - Kyrgyzstan.xlsx",
+    # received 2026-12-02). The form doesn't say whether it is waste generated, collected
+    # or landfilled, so the row is in neither basis table below. No rubber or leather is
+    # given; the shares sum to 100.
+    "Kyrgyzstan": [20.0, 6.0, 1.0, 6.0, 0.5, 0.0, 0.0, 21.0, 0.5, 10.0, 35.0],
+}
+WASTE_FRACTIONS_COUNTRY_ADDED_SOURCES = {
+    "KGZ": "CAREC Institute 2026, Kyrgyzstan national waste composition (WasteMAP data collection form)",
+}
 WASTE_FRACTIONS_COUNTRY = {
     COUNTRY_TO_ISO3[country]: value
-    for country, value in WASTE_FRACTIONS_COUNTRY.items()
+    for country, value in {**WASTE_FRACTIONS_COUNTRY, **WASTE_FRACTIONS_COUNTRY_ADDED}.items()
 }
 WASTE_FRACTIONS_COUNTRY = pd.DataFrame(WASTE_FRACTIONS_COUNTRY).T
 WASTE_FRACTIONS_COUNTRY.columns = [
