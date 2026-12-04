@@ -75,6 +75,7 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict
 
 from SWEET_python.city_params import City, CustomError
+from SWEET_python.constants import GWP100_CH4
 from SWEET_python.landfill import Landfill
 
 __all__ = [
@@ -243,8 +244,9 @@ def _to_tons_ch4(emissions: pd.DataFrame) -> pd.DataFrame:
     """m^3 of methane to tons of it, the way the city's own total is converted.
 
     ``City.sum_landfill_emissions`` converts to tons of CO2e and then divides by
-    28, which lands back on tons of methane. Reproduced rather than simplified
-    so that a per-site figure and the city figure it has to reconcile with pass
-    through identical arithmetic -- including the same rounding.
+    ``GWP100_CH4`` (28), which lands back on tons of methane. Reproduced rather
+    than simplified so that a per-site figure and the city figure it has to
+    reconcile with pass through identical arithmetic -- including the same
+    rounding.
     """
-    return emissions.map(City.convert_methane_m3_to_ton_co2e) / 28
+    return emissions.map(City.convert_methane_m3_to_ton_co2e) / GWP100_CH4

@@ -52,9 +52,14 @@ import pandas as pd
 from pydantic import BaseModel, Field, model_validator
 
 import SWEET_python.defaults_2019 as defaults_2019
+from SWEET_python.constants import (
+    GWP100_CH4,
+    MODEL_START_YEAR,
+    UNBURNABLE_TYPES,
+    UNKNOWN_CLIMATE_TEMPERATURE_C,
+)
 from SWEET_python.city_params import City, CityParameters, CustomError
 from SWEET_python.class_defs import DivsDF, LandfillType, LandfillWasteMassDF, Variant
-from SWEET_python.constants import MODEL_START_YEAR, UNBURNABLE_TYPES
 from SWEET_python import dst_allocation
 from SWEET_python import dst_common as common
 from SWEET_python import site_inflow
@@ -275,7 +280,10 @@ class AdvancedDSTCityRequest(BaseModel):
             "default) means none. Values outside 0-1 are clamped."
         ),
     )
-    temperature: float = Field(10.0, description="Average annual temperature, deg C.")
+    # decision: missing-climate
+    temperature: float = Field(
+        UNKNOWN_CLIMATE_TEMPERATURE_C, description="Average annual temperature, deg C."
+    )
     country: Optional[str] = Field(None, description="ISO3 country code (identity).")
     rmi_id: Optional[int] = Field(None, description="City/site identifier (identity).")
     other_landfills: Optional[OtherLandfillsSpec] = Field(
@@ -435,15 +443,17 @@ def _mass_flow(
 def _mef_compost(fractions_df: pd.DataFrame, ref_year: int) -> float:
     """Per-city compost emission factor, from food/green share at the reference year.
 
-    Mirrors City.cityparams_obj_for_blank_site: weighted CH4 factor for the
-    food/green split, scaled to CO2e (the *1.1023*0.7 is baked in).
+    In **t CO2e per tonne composted** — not methane — which is why
+    `City.estimate_diversion_emissions` adds it without the x28 it gives
+    anaerobic digestion, and `City.sum_landfill_emissions` divides the sum by 28.
+    `defaults_2019.compost_emission_factor`, the one the city paths use, which
+    says where each number comes from.
     """
     food = float(fractions_df.loc[ref_year, "food"])
     green = float(fractions_df.loc[ref_year, "green"])
-    denom = food + green
-    if denom <= 0:
+    if food + green <= 0:
         return 0.0
-    return (0.0055 * food / denom + 0.0139 * green / denom) * 1.1023 * 0.7
+    return defaults_2019.compost_emission_factor(food, green)
 
 
 def _pathway_splits(
@@ -464,9 +474,10 @@ def _pathway_splits(
     recycling share, each split in proportion, can overrun the paper while the
     city still has plastic and glass that only recycling wants. In those years the
     split moves toward a routing that fits (``dst_allocation.solve_allocation``,
-    the city DST's solver) by the smallest step that takes every material back
-    within what the city generates. Recycling then leans on plastic, metal and
-    glass and leaves the paper to compost.
+    the max-flow test the city DST decides fit with, costing each material the
+    number of pathways that can take it) by the smallest step that takes every
+    material back within what the city generates. Recycling then leans on
+    plastic, metal and glass and leaves the paper to compost.
 
     The smallest step keeps the answer continuous: a request just past where the
     proportional split stops fitting gets a split just past proportional, not the
@@ -522,11 +533,21 @@ def _rerouted_split(
     every overrun material back to what the city generates is a closed form.
     """
     eligibility = {p: set(city.div_components[p]) for p in DIVERSION_PATHWAYS}
+    # Each material costs the number of pathways that can take it, so the routing
+    # sends a pathway to what only it can take before what the others need too:
+    # recycling to plastic, metal and glass before paper. With no costs the solver
+    # returns any routing that fits, and the blend below could step toward
+    # recycling more of the paper compost is short of.
+    contention = {
+        c: sum(1 for p in DIVERSION_PATHWAYS if c in eligibility[p])
+        for c in composition.index
+    }
     result = dst_allocation.solve_allocation(
         {c: float(composition[c]) for c in composition.index},
         targets,
         eligibility=eligibility,
         treatments=DIVERSION_PATHWAYS,
+        costs=contention,
     )
     # A request exactly at its bound fits with nothing to spare, and the solver's
     # grid can round that to a shortfall of a few 1e-9. Refusing it would refuse
@@ -1634,7 +1655,7 @@ def run_advanced_dst_city_defaults(
 # --------------------------------------------------------------------------- #
 def _m3_to_tons_ch4(series: pd.Series) -> pd.Series:
     """m^3 of methane to tons, through the arithmetic the city's own total uses."""
-    return series.map(City.convert_methane_m3_to_ton_co2e) / 28
+    return series.map(City.convert_methane_m3_to_ton_co2e) / GWP100_CH4
 
 
 def _flare_series(landfill, index: pd.Index) -> pd.Series:
@@ -1880,6 +1901,7 @@ def run_advanced_dst_city(
     # else reads it. Everything downstream (per-component masses, diversion,
     # k-values, the compost emission factor) is then derived from the prevented
     # composition and total, which is what keeps the two in step. ---
+    # decision: food-waste-prevention
     prevented_baseline, prevented_scenario = common.variant_series(
         request.food_waste_prevention, years, implement_year, default=0.0
     )

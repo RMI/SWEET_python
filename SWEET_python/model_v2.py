@@ -30,12 +30,21 @@ import numpy as np
 import time
 import calendar
 import SWEET_python.defaults_2019 as defaults_2019
-from SWEET_python.constants import MODEL_START_YEAR, MODEL_END_YEAR
+from SWEET_python.constants import (
+    DEFAULT_FLARE_EFFICIENCY,
+    MODEL_START_YEAR,
+    MODEL_END_YEAR,
+)
 pd.set_option("display.max_rows", None)
 
 # Particulate emission factors (kg PM / m^3 CH4 destroyed by flaring)
 PM2P5_KG_PER_M3_CH4_FLARED: float = 0.00024
 PM10_KG_PER_M3_CH4_FLARED: float = 0.00024
+
+# Waste is taken as deposited mid-year, so it starts decaying half a year after
+# the start of its deposit year: exp(-k * (years_back - DECAY_DELAY_YEARS)). The
+# monthly engine applies the same offset so the two agree.
+DECAY_DELAY_YEARS: float = 0.5
 
 
 # Based on EPA's SWEET excel model for calculating methane emissions from municipal solid waste
@@ -93,7 +102,8 @@ class SWEET:
         # the actual landfill open year through 2050.
         year_range = np.arange(int(open_date), MODEL_END_YEAR + 1)
         if flare_efficiency is None:
-            flare_efficiency = pd.Series([1 for x in year_range], index=year_range)
+            # decision: flaring-uniform
+            flare_efficiency = pd.Series(DEFAULT_FLARE_EFFICIENCY, index=year_range)
         elif isinstance(flare_efficiency, dict):
             flare_efficiency = pd.Series(flare_efficiency)
 
@@ -116,7 +126,7 @@ class SWEET:
 
             # Precompute exponential decay term for all years at once
             ks_values = ks[waste].loc[year_range].values[:, None]
-            exp_term = np.exp(-ks_values * (years_back_matrix - 0.5))
+            exp_term = np.exp(-ks_values * (years_back_matrix - DECAY_DELAY_YEARS))
 
             # Vectorized waste mass, L_0, and MCF computation.
             waste_masses = waste_mass_df.loc[year_range, waste].values[:, None]
@@ -174,19 +184,19 @@ class SWEET:
             # deposits) that meant the change had no effect at all -- the
             # "biocover does not reduce emissions" bug (WasteMAP #719). This also
             # matches the monthly model, which already oxidises by emission month.
-            # `ch4_capture` is already net of destruction -- it is
-            # generation x capture_efficiency x flaring -- so the gas that the
-            # flare fails to destroy is sitting in `(ch4_produce - ch4_capture)`
-            # and is emitted there. A `+ ch4_capture * 0.02` term used to be
-            # added here on top of that, which charged the flare's inefficiency
-            # a second time: with the default flaring of 0.98 it added another
-            # 2% of the *destroyed* gas back as emissions. It also made this
-            # engine disagree with the monthly one (see the `trace_monthly`
-            # branch below), which has never had the extra term, so identical
-            # inputs produced ~3.7% higher emissions here than on the TRACE
-            # per-site path. The two now agree.
+            #
+            # Two streams leave the site. Gas not captured migrates through the
+            # cover and is oxidised there. Gas captured but not destroyed (flare
+            # slip, generation x capture x (1 - flaring)) leaves through the flare
+            # and never meets the cover, so it is not oxidised. This is the
+            # SWEET Excel workbook's formula ('CH4 Emit'!D10); oxidising the
+            # slip too made emissions ~0.8% low at a landfill with 60% capture.
+            # The slip is counted once: a `+ ch4_capture * 0.02` term on top of
+            # it once charged the flare's inefficiency twice.
+            ch4_uncaptured = ch4_produce * (1 - gas_capture_efficiency_values)
+            ch4_flare_slip = ch4_produce * gas_capture_efficiency_values - ch4_capture
             ch4_year_total = np.sum(
-                (ch4_produce - ch4_capture) * (1 - oxidation_factor_values[None, :]),
+                ch4_uncaptured * (1 - oxidation_factor_values[None, :]) + ch4_flare_slip,
                 axis=0,
             )
 
@@ -257,7 +267,7 @@ class SWEET:
 
         gas_capture_values = expand_to_months(gas_capture_efficiency)
         oxidation_values = expand_to_months(oxidation_factor)
-        flare_values = expand_to_months(flare_efficiency if flare_efficiency is not None else 0.98)
+        flare_values = expand_to_months(flare_efficiency if flare_efficiency is not None else DEFAULT_FLARE_EFFICIENCY)
 
         # Setup mask for valid emission-addition month pairs (emit month >= add month)
         mask_valid = np.tri(n_months, n_months, k=0, dtype=bool)
@@ -291,7 +301,7 @@ class SWEET:
             # Apply half-year offset to match annual model's -0.5 convention
             # The annual model uses exp(-k * (years_back - 0.5)), which assumes waste 
             # deposited mid-year. We subtract 0.5 * k (at deposit month) from the integral.
-            half_year_offset = 0.5 * ks_monthly[None, :]  # k at deposit month
+            half_year_offset = DECAY_DELAY_YEARS * ks_monthly[None, :]  # k at deposit month
             integral_adjusted = integral - half_year_offset
             
             # Mask out deposits younger than the ~half-year emission lag (analogous
@@ -329,7 +339,11 @@ class SWEET:
 
             # Capture and emissions
             capture = ch4_total * gas_capture_values * flare_values
-            emissions = (ch4_total - capture) * (1 - oxidation_values)
+            # Uncaptured gas is oxidised in the cover; flare slip leaves through
+            # the flare and is not (as in the annual engine above).
+            uncaptured = ch4_total * (1 - gas_capture_values)
+            flare_slip = ch4_total * gas_capture_values - capture
+            emissions = uncaptured * (1 - oxidation_values) + flare_slip
 
             # Store in result arrays
             ch4_df[:, i] = ch4_total

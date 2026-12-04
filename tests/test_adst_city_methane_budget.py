@@ -108,17 +108,23 @@ def test_asking_for_the_budget_changes_nothing():
 
 def test_captured_and_oxidised_follow_the_sites_rates():
     """One capturing landfill: captured is generation x capture x flare, and the
-    cover oxidises its share of whatever is not captured."""
+    cover oxidises its share of what the gas system does not collect. The gas a
+    flare fails to burn leaves through the flare, past the cover, so none of it is
+    oxidised (SWEET#109)."""
     result = run_advanced_dst_city(
         _request([_landfill(LANDFILL, gas=0.6, flaring=0.9)]), with_methane_budget=True
     )
     budget = result["methane_budget"]["baseline"]
     live = budget.generated > 0
+    generated = budget.generated[live]
 
-    np.testing.assert_allclose(budget.captured[live], budget.generated[live] * 0.6 * 0.9)
+    np.testing.assert_allclose(budget.captured[live], generated * 0.6 * 0.9)
     np.testing.assert_allclose(
-        budget.oxidised[live],
-        (budget.generated[live] - budget.captured[live]) * OX_CAP["landfill"],
+        budget.oxidised[live], generated * (1 - 0.6) * OX_CAP["landfill"]
+    )
+    np.testing.assert_allclose(
+        budget.emitted[live],
+        generated * (1 - 0.6) * (1 - OX_CAP["landfill"]) + generated * 0.6 * (1 - 0.9),
     )
 
 
