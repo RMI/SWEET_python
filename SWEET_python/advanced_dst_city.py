@@ -52,9 +52,14 @@ import pandas as pd
 from pydantic import BaseModel, Field, model_validator
 
 import SWEET_python.defaults_2019 as defaults_2019
+from SWEET_python.constants import (
+    GWP100_CH4,
+    MODEL_START_YEAR,
+    UNBURNABLE_TYPES,
+    UNKNOWN_CLIMATE_TEMPERATURE_C,
+)
 from SWEET_python.city_params import City, CityParameters, CustomError
 from SWEET_python.class_defs import DivsDF, LandfillType, LandfillWasteMassDF, Variant
-from SWEET_python.constants import MODEL_START_YEAR, UNBURNABLE_TYPES
 from SWEET_python import dst_allocation
 from SWEET_python import dst_common as common
 from SWEET_python import site_inflow
@@ -275,7 +280,10 @@ class AdvancedDSTCityRequest(BaseModel):
             "default) means none. Values outside 0-1 are clamped."
         ),
     )
-    temperature: float = Field(10.0, description="Average annual temperature, deg C.")
+    # decision: missing-climate
+    temperature: float = Field(
+        UNKNOWN_CLIMATE_TEMPERATURE_C, description="Average annual temperature, deg C."
+    )
     country: Optional[str] = Field(None, description="ISO3 country code (identity).")
     rmi_id: Optional[int] = Field(None, description="City/site identifier (identity).")
     other_landfills: Optional[OtherLandfillsSpec] = Field(
@@ -435,15 +443,17 @@ def _mass_flow(
 def _mef_compost(fractions_df: pd.DataFrame, ref_year: int) -> float:
     """Per-city compost emission factor, from food/green share at the reference year.
 
-    Mirrors City.cityparams_obj_for_blank_site: weighted CH4 factor for the
-    food/green split, scaled to CO2e (the *1.1023*0.7 is baked in).
+    In **t CO2e per tonne composted** — not methane — which is why
+    `City.estimate_diversion_emissions` adds it without the x28 it gives
+    anaerobic digestion, and `City.sum_landfill_emissions` divides the sum by 28.
+    `defaults_2019.compost_emission_factor`, the one the city paths use, which
+    says where each number comes from.
     """
     food = float(fractions_df.loc[ref_year, "food"])
     green = float(fractions_df.loc[ref_year, "green"])
-    denom = food + green
-    if denom <= 0:
+    if food + green <= 0:
         return 0.0
-    return (0.0055 * food / denom + 0.0139 * green / denom) * 1.1023 * 0.7
+    return defaults_2019.compost_emission_factor(food, green)
 
 
 def _pathway_splits(
@@ -1880,6 +1890,7 @@ def run_advanced_dst_city(
     # else reads it. Everything downstream (per-component masses, diversion,
     # k-values, the compost emission factor) is then derived from the prevented
     # composition and total, which is what keeps the two in step. ---
+    # decision: food-waste-prevention
     prevented_baseline, prevented_scenario = common.variant_series(
         request.food_waste_prevention, years, implement_year, default=0.0
     )

@@ -23,19 +23,40 @@ import socket
 from fastapi import HTTPException
 from SWEET_python.landfill import Landfill
 from SWEET_python.singapore_k import compute_singapore_k
+from SWEET_python import after_diversion
 import SWEET_python.defaults_2019 as defaults_2019
 import SWEET_python.mcf as mcf_defaults
 import SWEET_python.site_type_defaults as site_type_defaults
-from SWEET_python.population import average_growth_rates, country_population_series
+from SWEET_python.population import (
+    average_growth_rates,
+    city_population_series,
+    country_population_series,
+    parse_city_population,
+)
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import OperationalError as SQLAlchemyOperationalError
 from datetime import datetime
 import time
+import SWEET_python.gas_capture as gas_capture
+import SWEET_python.oxidation as oxidation
 from SWEET_python.constants import (
+    CH4_DENSITY_KG_PER_M3,
+    COMBUSTION_REJECT_RATE,
+    DEFAULT_FLARE_EFFICIENCY,
+    DEGRADABLE_TYPES,
+    DIVERSION_ELIGIBILITY,
+    GWP100_CH4,
     MODEL_START_YEAR,
     MODEL_END_YEAR,
+    MODEL_YEAR_MIN,
+    NEVER_CLOSES,
+    NON_COMPOSTABLE_NOT_TARGETED,
+    RECYCLING_YIELD,
+    UNKNOWN_CLIMATE_PRECIPITATION_MM,
+    UNKNOWN_CLIMATE_TEMPERATURE_C,
+    UNPROCESSABLE_SHARE,
     WASTE_TYPES,
     WasteTypeSet,
 )
@@ -46,8 +67,15 @@ from SWEET_python.constants import (
 #: rows as one per YEAR of a site, rather than the legacy input's one per SOURCE record.
 ROW_YEAR_COLUMN = "row_year"
 
+#: Optional column on a site's dated rows: the gas collection efficiency for every year
+#: without a report of its own, used instead of carrying the nearest report. Climate
+#: TRACE sets it to the average capture a GHGRP site's emissions and metered gas imply,
+#: so the years after its last report take that average, not the last report alone.
+#: Absent or blank, those years carry the nearest report, as before.
+CAPTURE_FILL_COLUMN = "gas_collection_efficiency_fill"
 
-def _carried_series(years, values, years_range):
+
+def _carried_series(years, values, years_range, fill=None):
     """One value per model year from the years a site reported one, or None if none did.
 
     One distinct value is that value in every year. Several make a step series: the
@@ -55,23 +83,32 @@ def _carried_series(years, values, years_range):
     forward until the next report, and the latest forward to the end. Two values in one
     year are averaged first.
 
+    ``fill``, when given, replaces the carrying: each reported year keeps its value, and
+    every other year takes ``fill``. With nothing reported, every year takes ``fill``.
+
     Used for rows that carry their own year (``ROW_YEAR_COLUMN``). The consolidated
-    facility table resolves gas collection efficiency and oxidation once per site today
-    and repeats the value on every year, so this gives a constant; if upstream starts
-    resolving them per year, the series follows the reports with no change here.
+    facility table's ``precise_v1`` strategy resolves gas collection efficiency and
+    oxidation within each year, so a site that reports them yearly gets a series that
+    follows the reports.
     """
     # na_value: a nullable column (Int64, Float64) holds pd.NA, which a plain float
     # conversion refuses.
     years = pd.to_numeric(pd.Series(years, dtype=object), errors="coerce").to_numpy(dtype=float, na_value=np.nan)
     values = pd.to_numeric(pd.Series(values, dtype=object), errors="coerce").to_numpy(dtype=float, na_value=np.nan)
     usable = ~np.isnan(years) & ~np.isnan(values)
+    index = pd.Index(years_range)
+    has_fill = fill is not None and not pd.isna(fill)
     if not usable.any():
-        return None
+        return pd.Series(float(fill), index=index) if has_fill else None
     reported = (
         pd.Series(values[usable], index=years[usable].astype(int))
         .groupby(level=0).mean().sort_index()
     )
-    index = pd.Index(years_range)
+    if has_fill:
+        series = pd.Series(float(fill), index=index)
+        inside = reported.index.intersection(index)
+        series.loc[inside] = reported.loc[inside].to_numpy()
+        return series
     if reported.nunique() == 1:
         return pd.Series(float(reported.iloc[0]), index=index)
     full = reported.reindex(reported.index.union(index)).ffill().bfill()
@@ -159,19 +196,41 @@ def _build_oxidation_series(default_value, canonical_row, time_series_rows, year
     return series
 
 
-# Site-type fallbacks for gas capture and oxidation. Single definition, shared by both
-# `_trace` entry points via `_resolve_gas_capture` below. `uncertainty.py` in the TRACE
-# pipeline mirrors these tables (SWEET_GAS_CAPTURE_DEFAULTS /
-# SWEET_OXIDATION_DEFAULTS_*), so a change here must be made there too.
-GAS_EFF_OPTIONS = {
-    "Sanitary Landfill": 0.6,
-    "Controlled Dumpsite": 0.45,
-    "Dumpsite": 0.0,
-}
-OX_OPTIONS = {
-    "ox_nocap": {"Sanitary Landfill": 0.1, "Controlled Dumpsite": 0.05, "Dumpsite": 0.0},
-    "ox_cap": {"Sanitary Landfill": 0.22, "Controlled Dumpsite": 0.1, "Dumpsite": 0.0},
-}
+# Site-type fallbacks for gas capture and oxidation, keyed by the site-type strings the
+# `_trace` entry points carry, and shared by both via `_resolve_gas_capture` below. The
+# tables live in SWEET_python.gas_capture and SWEET_python.oxidation; these names stay
+# because importers read them from here. `uncertainty.py` in the TRACE pipeline mirrors
+# these tables (SWEET_GAS_CAPTURE_DEFAULTS / SWEET_OXIDATION_DEFAULTS_*), so a change
+# there must be made here too.
+GAS_EFF_OPTIONS = gas_capture.GAS_CAPTURE_EFFICIENCY_BY_SITE_TYPE_NAME
+OX_OPTIONS = oxidation.OX_OPTIONS_BY_SITE_TYPE_NAME
+
+# How far a waste type's diversion may exceed what is generated, as a share of the city's
+# waste, and still count as all of it. `mass_checker_math` accepts a diversion within
+# this of the type's fraction, and `_calculate_net_masses` sets a leftover within it to 0.
+# Before, the second step rejected any value below zero. Where a city incinerates all of
+# a type, floating-point arithmetic leaves a few nanotonnes below zero (Osaka's paper
+# -6e-11 t, Yokohama's food -9e-5 t, ~1e-10 of their waste), and `load_andre_params`
+# returned with no landfills, which stopped WasteMAP's cities build.
+MASS_CHECK_TOLERANCE = 1e-5
+
+
+def _zero_accepted_deficits(net, total):
+    """*net* with every deficit the mass check accepts set to 0.
+
+    *net* is the leftover of each waste type after diversion: a Series of types with
+    *total* the city's waste, or a DataFrame of years x types with *total* each year's
+    waste. A leftover between ``-MASS_CHECK_TOLERANCE * total`` and 0 is rounding, not
+    over-diversion, and becomes 0. A larger deficit stays negative, so the checks after
+    this still refuse it.
+    """
+    if isinstance(net, pd.DataFrame):
+        limit = MASS_CHECK_TOLERANCE * pd.Series(total, index=net.index).abs()
+        accepted = net.lt(0) & net.ge(-limit, axis=0)
+    else:
+        limit = MASS_CHECK_TOLERANCE * abs(float(total))
+        accepted = (net < 0) & (net >= -limit)
+    return net.mask(accepted, 0.0)
 
 
 def _resolve_gas_capture(flag, site_type, canonical_row, time_series_rows, years_range):
@@ -240,7 +299,13 @@ def _resolve_gas_capture(flag, site_type, canonical_row, time_series_rows, years
         and 'gas_collection_efficiency' in time_series_rows.columns
     ):
         efficiency = pd.to_numeric(time_series_rows['gas_collection_efficiency'], errors='coerce')
-        carried = _carried_series(time_series_rows[ROW_YEAR_COLUMN], efficiency, years_range)
+        # A caller's value for the years without a report, where it gives one. One per
+        # site; several are averaged.
+        fill = None
+        if CAPTURE_FILL_COLUMN in time_series_rows.columns:
+            given = pd.to_numeric(time_series_rows[CAPTURE_FILL_COLUMN], errors='coerce').dropna()
+            fill = float(given.mean()) if len(given) else None
+        carried = _carried_series(time_series_rows[ROW_YEAR_COLUMN], efficiency, years_range, fill=fill)
         if carried is None and efficiency.notna().any():
             # A measured value on rows with no usable year is still the site's own value.
             # Falling through to the emissions-year rule below would drop it for the
@@ -278,6 +343,113 @@ def _resolve_gas_capture(flag, site_type, canonical_row, time_series_rows, years
     return presence, oxidation_value, pd.Series(value, index=years_range)
 
 
+#: The city's own yearly waste, in tonnes, on a Climate TRACE city-site row (SINIR's
+#: ``city_waste.msw_generated_metric_tons_per_year`` for Brazil), and its year.
+CITY_WASTE_COLUMN = "city_waste_tonnes"
+CITY_WASTE_YEAR_COLUMN = "city_waste_year"
+#: True on a city-site row Climate TRACE adds for a year the city reported sending its
+#: waste to other sites and not this one. Its % is blank, so a SWEET without this rule
+#: fills it as it fills any unreported year; this one reads it as 0%.
+SENT_ELSEWHERE_COLUMN = "ctf_sent_elsewhere"
+
+
+def _city_sizes(citysite_rows):
+    """Each city's size for splitting a shared site: ``(sizes, basis)``.
+
+    The size is the city's own waste in tonnes when every city at the site has a
+    positive figure, else its population (``basis`` is ``"waste"`` or
+    ``"population"``). The two are never mixed at one site, because a share is a
+    size divided by the site's sum of sizes and tonnes plus people means nothing.
+    """
+    cities = citysite_rows.groupby('city_id').size().index
+    if CITY_WASTE_COLUMN in citysite_rows.columns:
+        rows = citysite_rows
+        if CITY_WASTE_YEAR_COLUMN in rows.columns:
+            rows = rows.sort_values(CITY_WASTE_YEAR_COLUMN)
+        waste = pd.to_numeric(rows[CITY_WASTE_COLUMN], errors='coerce')
+        waste = waste.where(waste > 0).groupby(rows['city_id']).last().reindex(cities)
+        if waste.notna().all():
+            return waste, "waste"
+    pop = (citysite_rows.sort_values('city_population_year')
+                        .groupby('city_id')['city_population'].last())
+    return pop.reindex(cities).fillna(0.0), "population"
+
+
+def _intake_years(years_range, open_date, close_date):
+    """1.0 in each year a site takes waste, from its open year through its close year; else 0.0."""
+    # decision: intake-through-close-year
+    accepting = pd.Series(0.0, index=years_range)
+    accepting.loc[open_date:close_date] = 1.0
+    return accepting
+
+
+def _city_shares_of_site(citysite_rows, years_range):
+    """Each city's share of a shared site's intake, per year (rows sum to 1).
+
+    A city's weight in a year is its size (:func:`_city_sizes`) times the % of its
+    waste it sent to this site that year. Weights are divided by the site's sum each
+    year, so the site keeps its own intake and only its split between cities depends
+    on them.
+
+    With sizes in tonnes, a weight is the tonnes the city reports sending, which is
+    what the split should follow. Population stood in for it, and collected waste
+    per person in Brazil runs from about 0.2 to 1.5 kg/day between cities, so a
+    small town sharing a site with a city took several times its own waste.
+
+    A year the city reported sending its waste elsewhere (``ctf_sent_elsewhere``) is
+    0%. A year it reported nothing takes its average % over the years it reported,
+    those zeros included. Averaging only the years a link appears gave a city that
+    switched sites 100% at both in every year outside the reports.
+    """
+    # decision: multi-city-site-split
+    sizes, _basis = _city_sizes(citysite_rows)
+
+    pct = pd.to_numeric(citysite_rows['ctf_percent_of_waste_sent'], errors='coerce').to_numpy()
+    sent_elsewhere = _sent_elsewhere(citysite_rows)
+    pct = np.where(sent_elsewhere, 0.0, pct)
+
+    # Reported % by (year, city), as a fraction 0..1. A year's rows are averaged
+    # first, so a year with more rows (one per gas-capture record) counts once.
+    reports = pd.DataFrame({
+        'ctf_year': citysite_rows['ctf_year'].to_numpy(),
+        'city_id': citysite_rows['city_id'].to_numpy(),
+        'pct': pct / 100.0,
+    })
+
+    def weights(rows):
+        obs = rows.groupby(['ctf_year', 'city_id'])['pct'].mean().unstack('city_id')
+        obs = obs.reindex(columns=sizes.index)
+        avg_pct = obs.mean().fillna(0.0)             # over the years each link reports
+        P = obs.reindex(index=years_range).fillna(avg_pct)
+        return P.mul(sizes, axis=1), avg_pct.mul(sizes)   # weight_i,t = size_i * pct_i,t
+
+    W, fill = weights(reports)
+
+    # Which years the site takes waste does not depend on the sent-elsewhere rows:
+    # it is decided from the reported rows alone, as before them, so only the split
+    # between cities moves. A year every linked city reported at 0% still takes none.
+    reported_W, _ = weights(reports[~sent_elsewhere])
+    takes_waste = reported_W.sum(axis=1) > 0
+
+    # A year the site takes waste but no linked city reported sending it any is split
+    # as an unreported year is. Failing that, by the cities' sizes.
+    # decision: site-year-no-sender
+    if not fill.sum() > 0:
+        fill = sizes
+    no_sender = takes_waste & ~(W.sum(axis=1) > 0)
+    W.loc[no_sender, :] = fill.to_numpy()
+    W.loc[~takes_waste, :] = 0.0
+    return W.div(W.sum(axis=1), axis=0).fillna(0.0)
+
+
+def _sent_elsewhere(citysite_rows):
+    """Which city-site rows Climate TRACE added for a year sent elsewhere (a bool array)."""
+    if SENT_ELSEWHERE_COLUMN not in citysite_rows.columns:
+        return np.zeros(len(citysite_rows), dtype=bool)
+    flag = citysite_rows[SENT_ELSEWHERE_COLUMN].astype('boolean').fillna(False)
+    return flag.to_numpy(dtype=bool)
+
+
 # The way this model is set up is based on the unit of a City, corresponding to the City class.
 # Cities can have multiple sets of CityParameters, one for each scenario.
 # Sets of CityParameters can have one or more landfills, dumpsites, waste to energy, etc.
@@ -290,6 +462,110 @@ UN_LISTED_CITY_MIN_POPULATION = 300_000
 #: city: the city's own population mixed with a larger agglomeration's (Manila City's
 #: 2020-2035 rate came out at +16.9% a year).
 PLAUSIBLE_CITY_GROWTH = (0.98, 1.07)
+
+
+#: A site's reports from this year on are the ones averaged for its intake level.
+INTAKE_AVERAGE_FROM_YEAR = 2010
+
+#: A site is shrinking when a straight line through its reported years (the ones that
+#: set its level) slopes down with p below SHRINKING_MAX_P and falls to at most
+#: SHRINKING_MAX_FIT_RATIO of where it starts, over at least SHRINKING_MIN_YEARS years.
+#: Such a site follows its line, not population, from its first report on.
+SHRINKING_MIN_YEARS = 3
+SHRINKING_MAX_P = 0.05
+SHRINKING_MAX_FIT_RATIO = 0.75
+
+
+def _shrinking_line(per_year):
+    """``(slope, intercept)`` of a site's reported intake when it is clearly shrinking, else None.
+
+    Ordinary least squares on one value per year. Clearly shrinking means at least
+    ``SHRINKING_MIN_YEARS`` years, a downward slope with two-sided p below
+    ``SHRINKING_MAX_P``, and a line that falls to at most ``SHRINKING_MAX_FIT_RATIO`` of
+    its value at the first reported year by the last.
+    """
+    if len(per_year) < SHRINKING_MIN_YEARS:
+        return None
+    x = per_year.index.to_numpy(dtype=float)
+    y = per_year.to_numpy(dtype=float)
+    if np.ptp(x) == 0:
+        return None
+    # Imported here, not at the top: WasteMAP installs SWEET with --no-deps and has no
+    # scipy, and only Climate TRACE's site path reaches this.
+    from scipy import stats
+
+    fit = stats.linregress(x, y)
+    start = fit.intercept + fit.slope * x.min()
+    end = fit.intercept + fit.slope * x.max()
+    if fit.slope < 0 and fit.pvalue < SHRINKING_MAX_P and start > 0 and end <= SHRINKING_MAX_FIT_RATIO * start:
+        return float(fit.slope), float(fit.intercept)
+    return None
+
+
+def _site_intake_series(report_years, report_tonnes, years, growth_factor, fallback_tonnes):
+    """A site's yearly intake from its reported years: the projection, then the reports.
+
+    1. One value per reported year (the mean of that year's rows), so a year reported
+       twice counts once.
+    2. Each year's value is moved to a common year along the population curve
+       (``growth_factor``), and those are averaged. That is the average of the reports
+       anchored at the years they describe, not at the latest one: an average of
+       2014-2019 grown from 2019 understated a growing site's whole series by two or
+       three years of growth.
+    3. Every model year is that level grown by population, and each reported year is
+       then overwritten with its own value.
+
+    A clearly shrinking site (:func:`_shrinking_line`) follows its straight line instead
+    between its first and last reports, never below zero: projected by population, a
+    site taking less and less waste jumped back to its average after its last report.
+    After its last report it keeps that report's value in every year, rather than
+    following the line down to zero. Before its first report it follows population up
+    to the line's value there, since a falling line climbs without limit going back.
+
+    Reports from ``INTAKE_AVERAGE_FROM_YEAR`` on set the level when there are any.
+    Undated values are averaged as they are, anchored at 2020, as before; with no
+    value at all, ``fallback_tonnes``.
+
+    ``growth_factor(years)`` gives population growth factors relative to any fixed
+    year; the result doesn't depend on which.
+    """
+    # decision: intake-follows-population
+    years = np.asarray(years)
+    reports = pd.DataFrame({
+        "year": pd.to_numeric(pd.Series(report_years), errors="coerce").to_numpy(dtype=float),
+        "tonnes": pd.to_numeric(pd.Series(report_tonnes), errors="coerce").to_numpy(dtype=float),
+    }).dropna(subset=["tonnes"])
+    dated = reports.dropna(subset=["year"])
+    per_year = dated.groupby(dated["year"].astype(int))["tonnes"].mean()
+
+    if per_year.empty:
+        level = reports["tonnes"].mean() if len(reports) else np.nan
+        if np.isnan(level):
+            level = fallback_tonnes
+        series = level * growth_factor(years) / growth_factor(np.array([2020]))[0]
+    else:
+        basis = per_year[per_year.index >= INTAKE_AVERAGE_FROM_YEAR]
+        if basis.empty:
+            basis = per_year
+        level = float(np.mean(basis.to_numpy() / growth_factor(basis.index.to_numpy())))
+        series = level * growth_factor(years)
+        # decision: shrinking-site-follows-its-line
+        line = _shrinking_line(basis)
+        if line is not None:
+            slope, intercept = line
+            first, last = int(basis.index.min()), int(basis.index.max())
+            at_first = max(intercept + slope * first, 0.0)
+            series = np.where(
+                years < first,
+                at_first * growth_factor(years) / growth_factor(np.array([first]))[0],
+                np.where(years <= last, np.maximum(intercept + slope * years, 0.0), float(basis[last])),
+            )
+
+    series = np.array(series, dtype=float)
+    for year, tonnes in per_year.items():
+        if years[0] <= year <= years[-1]:
+            series[year - years[0]] = tonnes
+    return series
 
 
 def _city_growth(iso3, anchor_year, population, city_historic, city_future):
@@ -404,7 +680,7 @@ def country_population_trajectory(iso3):
 
 
 #: SWEET's own country names, lower-cased, to the codes its defaults are keyed by.
-_ISO3_BY_NAME = {name.lower(): iso3 for name, iso3 in defaults_2019.country_to_iso3.items()}
+_ISO3_BY_NAME = {name.lower(): iso3 for name, iso3 in defaults_2019.COUNTRY_TO_ISO3.items()}
 
 
 def _fold(text):
@@ -457,7 +733,7 @@ def _iso3_for(country):
     if not isinstance(country, str) or not country.strip():
         raise LookupError(f"No country given: {country!r}")
     country = country.strip()
-    if country.upper() in defaults_2019.region_lookup_iso3:
+    if country.upper() in defaults_2019.REGION_LOOKUP_ISO3:
         return country.upper()
     if country.lower() in _ISO3_BY_NAME:
         return _ISO3_BY_NAME[country.lower()]
@@ -649,7 +925,7 @@ class CityParameters(BaseModel):
             asset = (self.city_instance_attrs or {}).get("city_name", self.rmi_id)
             print(
                 f"WARNING: _singapore_k: missing temperature for asset {asset}; "
-                f"decomposition rate k will be NaN (this shouldn't happen)"
+                f"its decay rate uses {UNKNOWN_CLIMATE_TEMPERATURE_C} C (this shouldn't happen)"
             )
         self.ks, self.bf = compute_singapore_k(
             self.waste_fractions,
@@ -693,6 +969,106 @@ class CustomError(Exception):
         super().__init__(self.message)
 
 
+#: A cities-table row's controlled-dumpsite share, in percent. WasteMAP's query
+#: reads it from city_waste, where the SINIR loader puts "aterro controlado"; a row
+#: from an older query has no such column.
+CONTROLLED_DUMPSITE_PERCENT = "waste_treatment_controlled_dumpsite_percent"
+
+#: The same share in the published cities table the city DST opens a city from.
+PUBLISHED_CONTROLLED_DUMPSITE_PERCENT = "Percent of Waste to Controlled Dumpsites (%)"
+
+#: Where the generic city model's controlled dumpsite sits in its landfills: after
+#: the landfill with capture (0), the landfill without (1) and the dumpsite (2).
+CONTROLLED_DUMPSITE_LANDFILL = 3
+
+
+def _is_blank(value) -> bool:
+    """None, NaN, or a string with nothing in it: a cell left empty."""
+    if isinstance(value, str):
+        return not value.strip()
+    return value is None or pd.isna(value)
+
+
+def _controlled_dumpsite_percent(row) -> float:
+    """A cities-table row's controlled-dumpsite share in percent: NaN, like any
+    other blank share, when the row leaves it blank or has no such column."""
+    value = row.get(CONTROLLED_DUMPSITE_PERCENT)
+    return np.nan if _is_blank(value) else float(value)
+
+
+def _published_controlled_dumpsite_share(city_data: pd.DataFrame) -> float:
+    """A published city's controlled-dumpsite share as a fraction. A table published
+    before the column existed sent nothing there, so a missing or blank value is 0."""
+    if PUBLISHED_CONTROLLED_DUMPSITE_PERCENT not in city_data.columns:
+        return 0.0
+    value = city_data[PUBLISHED_CONTROLLED_DUMPSITE_PERCENT].values[0]
+    return 0.0 if _is_blank(value) else float(value) / 100
+
+
+def _published_takes(shares: dict, mixes: dict) -> dict:
+    """What a published city's composting, digestion and recycling take of each type,
+    as fractions of its waste: each one's share times its published mix."""
+    from SWEET_python import dst_allocation
+
+    return {
+        t: {w: shares.get(t, 0.0) * share for w, share in mixes[t].items()}
+        for t in dst_allocation.NON_COMBUSTION
+    }
+
+
+# decision: diversion-split
+def _incineration_burns_the_rest(waste: dict, shares: dict, mixes: dict) -> dict:
+    """A published city's incineration mix: the burnable waste its composting,
+    digestion and recycling leave, worked out exactly as `mass_checker_math` does, so
+    the city DST's baseline and a scenario that changes nothing burn the same.
+
+    The table's own incineration columns are not read. Before WasteMAP #716 they left
+    out metal, glass and other, which load_csv_new read as 0, so every scenario with
+    incineration missed its baseline. A table built before SWEET #127 burns in
+    proportion to all of the city's waste instead, and one built before metal and glass
+    stopped burning burns them too.
+
+    Args:
+        waste: {waste_type: fraction of the city's waste}.
+        shares: {diversion: fraction of the city's waste}.
+        mixes: {diversion: {waste_type: fraction of that diversion}} for composting,
+            digestion and recycling.
+    """
+    from SWEET_python import dst_allocation
+
+    burned = dst_allocation.incineration_mix(waste, _published_takes(shares, mixes))
+    return {w: burned.get(w, 0.0) for w in waste}
+
+
+# decision: diversion-eligibility
+def _published_incineration(waste: dict, shares: dict, mixes: dict) -> float:
+    """A published city's incineration share, at most the burnable waste its
+    composting, digestion and recycling leave.
+
+    A table built before metal and glass stopped burning can publish a share that
+    counts them. The city then burns all the burnable waste left, as `mass_checker_math`
+    does for a baseline, so its baseline and a scenario that changes nothing agree.
+
+    Raises CustomError("INVALID_PARAMETERS") for a share above all the waste left,
+    metal and glass included, as `mass_checker_math` does: no reading of the data
+    explains it, so it is refused rather than cut.
+    """
+    from SWEET_python import dst_allocation
+
+    share = float(shares.get("combustion", 0.0) or 0.0)
+    taken = _published_takes(shares, mixes)
+    left = sum(dst_allocation.left_after(waste, taken).values())
+    if share > left + dst_allocation.ACCEPT_TOLERANCE:
+        raise CustomError(
+            "INVALID_PARAMETERS",
+            f"This city's published incineration share is {share * 100:.1f}% of its "
+            f"waste, but its composting, anaerobic digestion and recycling leave only "
+            f"{left * 100:.1f}%.",
+        )
+    most = dst_allocation.max_incineration(waste, taken)
+    return min(share, most) if share > most + dst_allocation.ACCEPT_TOLERANCE else share
+
+
 def _move_to_existing_gas_capture(
     split_fractions: SplitFractions, existing_gas_pct: float
 ) -> SplitFractions:
@@ -700,8 +1076,8 @@ def _move_to_existing_gas_capture(
     landfills it already has with gas capture: the City DST's "move waste to
     existing gas capture" lever.
 
-    The landfill and dumpsite shares without capture take the rest,
-    ``1 - existing_gas_pct``, in the proportions they had to each other. A city
+    The landfill, dumpsite and controlled dumpsite shares without capture take the
+    rest, ``1 - existing_gas_pct``, in the proportions they had to each other. A city
     sending 34% of its waste to capture and 66% to a landfill without it, moved to
     90%, sends the other 10% to that landfill.
 
@@ -716,7 +1092,11 @@ def _move_to_existing_gas_capture(
             f"not {existing_gas_pct}",
         )
     with_capture = split_fractions.landfill_w_capture
-    without_capture = split_fractions.landfill_wo_capture + split_fractions.dumpsite
+    without_capture = (
+        split_fractions.landfill_wo_capture
+        + split_fractions.dumpsite
+        + split_fractions.controlled_dumpsite
+    )
     if with_capture <= 0:
         if existing_gas_pct > 0:
             raise CustomError(
@@ -737,6 +1117,7 @@ def _move_to_existing_gas_capture(
         landfill_w_capture=existing_gas_pct,
         landfill_wo_capture=split_fractions.landfill_wo_capture * scale,
         dumpsite=split_fractions.dumpsite * scale,
+        controlled_dumpsite=split_fractions.controlled_dumpsite * scale,
         new_w_capture=split_fractions.new_w_capture,
     )
 
@@ -754,73 +1135,15 @@ class City:
         self.iso3 = None
         self.baseline_parameters = None
         self.scenario_parameters = {}
-        self.components = WasteTypeSet(
-            {"food", "green", "wood", "paper_cardboard", "textiles"}
-        )
-        self.div_components = {
-            "compost": WasteTypeSet({"food", "green", "wood", "paper_cardboard"}),
-            "anaerobic": WasteTypeSet({"food", "green", "wood", "paper_cardboard"}),
-            "combustion": WasteTypeSet(
-                {
-                    "food",
-                    "green",
-                    "wood",
-                    "paper_cardboard",
-                    "textiles",
-                    "plastic",
-                    "rubber",
-                    "metal",
-                    "glass",
-                    "other",
-                }
-            ),
-            "recycling": WasteTypeSet(
-                {
-                    "wood",
-                    "paper_cardboard",
-                    "textiles",
-                    "plastic",
-                    "rubber",
-                    "metal",
-                    "glass",
-                    "other",
-                }
-            ),
-        }
+        self.components = WasteTypeSet(DEGRADABLE_TYPES)
+        self.div_components = dict(DIVERSION_ELIGIBILITY)
         self.waste_types = list(WASTE_TYPES)
-        self.unprocessable = {
-            "food": 0.0192,
-            "green": 0.042522,
-            "wood": 0.07896,
-            "paper_cardboard": 0.12,
-        }
-        self.non_compostable_not_targeted = {
-            "food": 0.1,
-            "green": 0.05,
-            "wood": 0.05,
-            "paper_cardboard": 0.1,
-        }
-        # The share of the waste sent to incineration that is landfilled unburned,
-        # as the material it was. None: everything sent to an incinerator stops
-        # producing methane. It was 0.1, SWEET's Excel "Reject Rate for
-        # Combustibles", sourced there as best professional judgement, and that
-        # 10% of food and paper was most of the modelled methane of a city that
-        # incinerates heavily. What an incinerator leaves is ash, nearly all of it
-        # mineral: the EU's Industrial Emissions Directive (Art. 50) holds its
-        # organic carbon under 3%, EPA's WARM counts no methane from it, and Japan
-        # landfills under 1% of the waste it processes unburned.
-        # decision: combustion-reject
-        self.combustion_reject_rate = 0.0
-        self.recycling_reject_rates = {
-            "wood": 0.8,
-            "paper_cardboard": 0.775,
-            "textiles": 0.99,
-            "plastic": 0.875,
-            "metal": 0.955,
-            "glass": 0.88,
-            "rubber": 0.78,
-            "other": 0.87,
-        }
+        # Diversion reject rates; see constants.py for each.
+        self.unprocessable = dict(UNPROCESSABLE_SHARE)
+        self.non_compostable_not_targeted = dict(NON_COMPOSTABLE_NOT_TARGETED)
+        self.combustion_reject_rate = COMBUSTION_REJECT_RATE
+        # Yields: the share of each type sent to recycling that is recycled.
+        self.recycling_reject_rates = dict(RECYCLING_YIELD)
         self.latitude = None
         self.longitude = None
         self.years_range = range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
@@ -874,6 +1197,7 @@ class City:
             ].values[0]
             / 100,
             dumpsite=city_data["Percent of Waste to Dumpsites (%)"].values[0] / 100,
+            controlled_dumpsite=_published_controlled_dumpsite_share(city_data),
         )
 
         div_component_fractions = DivComponentFractions(
@@ -925,39 +1249,8 @@ class City:
                 rubber=0,
                 other=0,
             ),
-            combustion=WasteFractions(
-                food=city_data[
-                    "Diversion Components: Incinerated Food (% of Total Incinerated)"
-                ].values[0]
-                / 100,
-                green=city_data[
-                    "Diversion Components: Incinerated Green (% of Total Incinerated)"
-                ].values[0]
-                / 100,
-                wood=city_data[
-                    "Diversion Components: Incinerated Wood (% of Total Incinerated)"
-                ].values[0]
-                / 100,
-                paper_cardboard=city_data[
-                    "Diversion Components: Incinerated Paper and Cardboard (% of Total Incinerated)"
-                ].values[0]
-                / 100,
-                textiles=city_data[
-                    "Diversion Components: Incinerated Textiles (% of Total Incinerated)"
-                ].values[0]
-                / 100,
-                plastic=city_data[
-                    "Diversion Components: Incinerated Plastic (% of Total Incinerated)"
-                ].values[0]
-                / 100,
-                metal=0,
-                glass=0,
-                rubber=city_data[
-                    "Diversion Components: Incinerated Rubber/Leather (% of Total Incinerated)"
-                ].values[0]
-                / 100,
-                other=0,
-            ),
+            # Worked out below from what the other three leave.
+            combustion=WasteFractions(**{w: 0.0 for w in self.waste_types}),
             recycling=WasteFractions(
                 wood=city_data[
                     "Diversion Components: Recycled Wood (% of Total Recycled)"
@@ -994,6 +1287,25 @@ class City:
                 food=0,
                 green=0,
             ),
+        )
+
+        # Incineration burns the burnable waste composting, digestion and recycling
+        # leave, and no more of it than there is.
+        published_waste = {
+            w: 0.0 if pd.isna(v) else v for w, v in waste_fractions.model_dump().items()
+        }
+        published_shares = {
+            d: 0.0 if pd.isna(v) else v for d, v in div_fractions.model_dump().items()
+        }
+        published_mixes = {
+            d: getattr(div_component_fractions, d).model_dump()
+            for d in ("compost", "anaerobic", "recycling")
+        }
+        burned = _published_incineration(published_waste, published_shares, published_mixes)
+        if burned < published_shares["combustion"]:
+            div_fractions.combustion = burned
+        div_component_fractions.combustion = WasteFractions(
+            **_incineration_burns_the_rest(published_waste, published_shares, published_mixes)
         )
 
         # ks = DecompositionRates(
@@ -1140,6 +1452,7 @@ class City:
             landfill_w_capture=city_data["Percent of Waste to Landfills with Gas Capture (%)"].values[0] / 100,
             landfill_wo_capture=city_data["Percent of Waste to Landfills without Gas Capture (%)"].values[0] / 100,
             dumpsite=city_data["Percent of Waste to Dumpsites (%)"].values[0] / 100,
+            controlled_dumpsite=_published_controlled_dumpsite_share(city_data),
         )
 
         div_component_fractions = DivComponentFractions(
@@ -1167,18 +1480,8 @@ class City:
                 rubber=0,
                 other=0,
             ),
-            combustion=WasteFractions(
-                food=city_data["Diversion Components: Incinerated Food (% of Total Incinerated)"].values[0] / 100,
-                green=city_data["Diversion Components: Incinerated Green (% of Total Incinerated)"].values[0] / 100,
-                wood=city_data["Diversion Components: Incinerated Wood (% of Total Incinerated)"].values[0] / 100,
-                paper_cardboard=city_data["Diversion Components: Incinerated Paper and Cardboard (% of Total Incinerated)"].values[0] / 100,
-                textiles=city_data["Diversion Components: Incinerated Textiles (% of Total Incinerated)"].values[0] / 100,
-                plastic=city_data["Diversion Components: Incinerated Plastic (% of Total Incinerated)"].values[0] / 100,
-                metal=0,
-                glass=0,
-                rubber=city_data["Diversion Components: Incinerated Rubber/Leather (% of Total Incinerated)"].values[0] / 100,
-                other=0,
-            ),
+            # Worked out below from what the other three leave.
+            combustion=WasteFractions(**{w: 0.0 for w in self.waste_types}),
             recycling=WasteFractions(
                 wood=city_data["Diversion Components: Recycled Wood (% of Total Recycled)"].values[0] / 100,
                 paper_cardboard=city_data["Diversion Components: Recycled Paper and Cardboard (% of Total Recycled)"].values[0] / 100,
@@ -1191,6 +1494,22 @@ class City:
                 food=0,
                 green=0,
             ),
+        )
+
+        # Incineration burns the burnable waste composting, digestion and recycling
+        # leave, and no more of it than there is.
+        published_mixes = {
+            d: getattr(div_component_fractions, d).model_dump()
+            for d in ("compost", "anaerobic", "recycling")
+        }
+        published_shares = div_fractions.iloc[0].to_dict()
+        div_fractions["combustion"] = _published_incineration(
+            waste_fractions_dict, published_shares, published_mixes
+        )
+        div_component_fractions.combustion = WasteFractions(
+            **_incineration_burns_the_rest(
+                waste_fractions_dict, published_shares, published_mixes
+            )
         )
 
         compost_dict = div_component_fractions.compost.model_dump()
@@ -1339,7 +1658,13 @@ class City:
 
         self.baseline_parameters = city_parameters
 
-    def load_andre_params(self, row, backfill=False):
+    def load_andre_params(
+        self,
+        row,
+        backfill=False,
+        income_id: Optional[str] = None,
+        composition_after_diversion: bool = False,
+    ):
         """
         Loads model parameters from the internal RMI WasteMAP database. Defaults are used
         where data is missing, incomplete, or incompatible.
@@ -1347,6 +1672,16 @@ class City:
         Args:
             row (tuple): row[0] is the index of the row in the dataframe used for input,
             row[1] is the row itself.
+            income_id: The country's World Bank income group, for the landfill/dump
+                split's last fallback (the shared site-type rule).
+                SWEET holds no income table; without one, only region and named
+                countries decide.
+            composition_after_diversion: The row's composition was surveyed on the
+                waste left after diversion (what reached the landfill or dump), not on
+                what the city generates. The diverted waste is added back
+                (`after_diversion.composition_before_diversion`); the tonnage is not
+                touched. Raises ValueError if the row has no usable composition. Not
+                read when ``backfill`` is set.
 
         Returns:
             None
@@ -1358,7 +1693,7 @@ class City:
             data_source = current_row["Data Source (Population)"].iloc[0]
             country = current_row["Country"].iloc[0]
             iso3 = current_row["Country ISO3"].iloc[0]
-            region = defaults_2019.region_lookup_iso3[iso3]
+            region = defaults_2019.REGION_LOOKUP_ISO3[iso3]
             year_of_data_pop = current_row["Year of Data Collection (Population)"].iloc[0]
             year_of_data_msw = current_row["Year of Data Collection (MSW)"].iloc[0]
             waste_mass = row["Waste Generation Rate (tons/year)"]
@@ -1400,7 +1735,7 @@ class City:
                 "recycling": waste_fractions.loc[:, list(self.div_components["recycling"])].div(waste_fractions.loc[:, list(self.div_components["recycling"])].sum(axis=1), axis=0),
             }
             precipitation_zone = defaults_2019.get_precipitation_zone(current_row["Average Annual Precipitation (mm/year)"].iloc[0])
-            mef_compost = ((0.0055 * waste_fractions["food"].values[0] / (waste_fractions["food"].values[0] + waste_fractions["green"].values[0])+ 0.0139 * waste_fractions["green"].values[0] / (waste_fractions["food"].values[0] + waste_fractions["green"].values[0]))* 1.1023 * 0.7)
+            mef_compost = defaults_2019.compost_emission_factor(waste_fractions["food"].values[0], waste_fractions["green"].values[0])
             # A big city keeps its own UN city rates; any other grows with its
             # country's population, year by year (_city_growth).
             city_growth_historic = current_row["Population Growth Rate: Historic (%)"].iloc[0] / 100 + 1
@@ -1440,7 +1775,7 @@ class City:
             self.country = country
             iso3 = row["iso"]
             self.iso3 = iso3
-            region = defaults_2019.region_lookup[country]
+            region = defaults_2019.REGION_LOOKUP[country]
             self.region = region
             year_of_data_pop = row["population_year"]
             assert np.isnan(year_of_data_pop) == False, "Population year is missing"
@@ -1519,17 +1854,20 @@ class City:
             if waste_mass_load != waste_mass_load:
                 # Use per capita default
                 self.waste_mass_defaults = True
-                if iso3 in defaults_2019.msw_per_capita_country:
-                    waste_per_capita = defaults_2019.msw_per_capita_country[iso3]
-                    year_of_data_msw = 2019
+                # decision: waste-per-capita-default
+                if iso3 in defaults_2019.MSW_PER_CAPITA_COUNTRY:
+                    waste_per_capita = defaults_2019.MSW_PER_CAPITA_COUNTRY[iso3]
                 else:
-                    waste_per_capita = defaults_2019.msw_per_capita_defaults[region]
-                    year_of_data_msw = 2019
+                    waste_per_capita = defaults_2019.MSW_PER_CAPITA_DEFAULTS[region]
                 waste_mass_load = waste_per_capita * population / 1000 * 365
+                # A rate times this population is already the population year's
+                # waste, so the year adjustment below must not move it again.
+                year_of_data_msw = int(year_of_data_pop)
 
             # Subtract mass that is informally collected
             # self.informal_fraction = np.nan_to_num(row['percent_informal_sector_percent_collected_by_informal_sector_percent']) / 100
             # self.waste_mass = self.waste_mass_load * (1 - self.informal_fraction)
+            # decision: all-city-waste-is-collected
             waste_mass = waste_mass_load
 
             # Adjust waste mass to account for difference in reporting years between msw and population
@@ -1588,19 +1926,9 @@ class City:
             waste_fractions = pd.DataFrame(waste_fractions, index=years)
 
             try:
+                # decision: diversion-emission-factors
                 # Calculate MEF for compost -- emissions from composted waste
-                mef_compost = (
-                    (
-                        0.0055
-                        * waste_fractions_dict["food"]
-                        / (waste_fractions_dict["food"] + waste_fractions_dict["green"])
-                        + 0.0139
-                        * waste_fractions_dict["green"]
-                        / (waste_fractions_dict["food"] + waste_fractions_dict["green"])
-                    )
-                    * 1.1023
-                    * 0.7
-                )  # / 28
+                mef_compost = defaults_2019.compost_emission_factor(waste_fractions_dict["food"], waste_fractions_dict["green"])
             except:
                 mef_compost = 0
 
@@ -1612,44 +1940,26 @@ class City:
             temperature = row["mean_yearly_temp_2000_2021"]
 
             # k values, which are decomposition rates
-            # ks = defaults_2019.k_defaults[precip_zone]
+            # ks = defaults_2019.K_DEFAULTS[precip_zone]
 
             # Model components
-            components = WasteTypeSet(
-                ["food", "green", "wood", "paper_cardboard", "textiles"]
-            )
+            components = WasteTypeSet(DEGRADABLE_TYPES)
 
             # Compost params
-            compost_components = WasteTypeSet(
-                ["food", "green", "wood", "paper_cardboard"]
-            )
+            compost_components = DIVERSION_ELIGIBILITY["compost"]
+            # A blank share stays NaN until the default checks below have seen it; the
+            # shares are zero-filled after them. Zeroing compost here made every city look
+            # as if it reported diversion, so no city ever took the country defaults.
             compost_fraction = float(row["waste_treatment_compost_percent"]) / 100
-            if np.isnan(compost_fraction):
-                compost_fraction = 0.0
 
             # Anaerobic digestion params
-            anaerobic_components = WasteTypeSet(
-                ["food", "green", "wood", "paper_cardboard"]
-            )
+            anaerobic_components = DIVERSION_ELIGIBILITY["anaerobic"]
             anaerobic_fraction = (
                 float(row["waste_treatment_anaerobic_digestion_percent"]) / 100
             )
 
             # Combustion params
-            combustion_components = WasteTypeSet(
-                [
-                    "food",
-                    "green",
-                    "wood",
-                    "paper_cardboard",
-                    "textiles",
-                    "plastic",
-                    "rubber",
-                    "metal",
-                    "glass",
-                    "other",
-                ]
-            )
+            combustion_components = DIVERSION_ELIGIBILITY["combustion"]
             value1 = float(row["waste_treatment_incineration_percent"])
             value2 = float(row["waste_treatment_advanced_thermal_treatment_percent"])
             if np.isnan(value1) and np.isnan(value2):
@@ -1658,18 +1968,7 @@ class City:
                 combustion_fraction = (np.nan_to_num(value1) + np.nan_to_num(value2)) / 100
 
             # Recycling params
-            recycling_components = WasteTypeSet(
-                [
-                    "wood",
-                    "paper_cardboard",
-                    "textiles",
-                    "plastic",
-                    "rubber",
-                    "metal",
-                    "glass",
-                    "other",
-                ]
-            )
+            recycling_components = DIVERSION_ELIGIBILITY["recycling"]
             recycling_fraction = float(row["waste_treatment_recycling_percent"]) / 100
 
             # How much waste is diverted to landfill with gas capture
@@ -1687,11 +1986,14 @@ class City:
             div_components["recycling"] = recycling_components
 
             # Determine if we need to use defaults for landfills and diversion fractions
+            # decision: other-treatment-shares-landfilled
+            controlled_dumpsite_percent = _controlled_dumpsite_percent(row)
             landfill_inputs = [
                 float(row["waste_treatment_sanitary_landfill_landfill_gas_system_percent"]),
                 float(row["waste_treatment_controlled_landfill_percent"]),
                 float(row["waste_treatment_landfill_unspecified_percent"]),
                 float(row["waste_treatment_open_dump_percent"]),
+                controlled_dumpsite_percent,
             ]
             all_nan_fill = all(np.isnan(value) for value in landfill_inputs)
             total_fill = sum(0 if np.isnan(x) else x for x in landfill_inputs) / 100
@@ -1706,21 +2008,22 @@ class City:
             # First case to check: all diversions and landfills are 0. Use defaults.
             self.diversion_defaults = False
             self.landfill_split_defaults = False
+            # decision: diversion-defaults
             if all_nan_fill and all_nan_div:
-                if iso3 in defaults_2019.fraction_composted_country:
-                    compost_fraction = defaults_2019.fraction_composted_country[iso3]
+                if iso3 in defaults_2019.FRACTION_COMPOSTED_COUNTRY:
+                    compost_fraction = defaults_2019.FRACTION_COMPOSTED_COUNTRY[iso3]
                     self.diversion_defaults = True
-                elif region in defaults_2019.fraction_composted:
-                    compost_fraction = defaults_2019.fraction_composted[region]
+                elif region in defaults_2019.FRACTION_COMPOSTED:
+                    compost_fraction = defaults_2019.FRACTION_COMPOSTED[region]
                     self.diversion_defaults = True
                 else:
                     compost_fraction = 0.0
 
-                if iso3 in defaults_2019.fraction_incinerated_country:
-                    combustion_fraction = defaults_2019.fraction_incinerated_country[iso3]
+                if iso3 in defaults_2019.FRACTION_INCINERATED_COUNTRY:
+                    combustion_fraction = defaults_2019.FRACTION_INCINERATED_COUNTRY[iso3]
                     self.diversion_defaults = True
-                elif region in defaults_2019.fraction_incinerated:
-                    combustion_fraction = defaults_2019.fraction_incinerated[region]
+                elif region in defaults_2019.FRACTION_INCINERATED:
+                    combustion_fraction = defaults_2019.FRACTION_INCINERATED[region]
                     self.diversion_defaults = True
                 else:
                     combustion_fraction = 0.0
@@ -1732,26 +2035,26 @@ class City:
                         "dumpsite": 0.0,
                     }
                 else:
-                    if iso3 in defaults_2019.fraction_open_dumped_country:
+                    if iso3 in defaults_2019.FRACTION_OPEN_DUMPED_COUNTRY:
                         split_fractions = {
                             "landfill_w_capture": 0.0,
-                            "landfill_wo_capture": defaults_2019.fraction_landfilled_country[
+                            "landfill_wo_capture": defaults_2019.FRACTION_LANDFILLED_COUNTRY[
                                 iso3
                             ],
-                            "dumpsite": defaults_2019.fraction_open_dumped_country[iso3],
+                            "dumpsite": defaults_2019.FRACTION_OPEN_DUMPED_COUNTRY[iso3],
                         }
                         self.landfill_split_defaults = True
-                    elif region in defaults_2019.fraction_open_dumped:
+                    elif region in defaults_2019.FRACTION_OPEN_DUMPED:
                         split_fractions = {
                             "landfill_w_capture": 0.0,
-                            "landfill_wo_capture": defaults_2019.fraction_landfilled[
+                            "landfill_wo_capture": defaults_2019.FRACTION_LANDFILLED[
                                 region
                             ],
-                            "dumpsite": defaults_2019.fraction_open_dumped[region],
+                            "dumpsite": defaults_2019.FRACTION_OPEN_DUMPED[region],
                         }
                         self.landfill_split_defaults = True
                     else:
-                        if site_type_defaults.landfill_is_default(iso3):
+                        if site_type_defaults.landfill_is_default(iso3, income_id):
                             split_fractions = {
                                 "landfill_w_capture": 0,
                                 "landfill_wo_capture": 1,
@@ -1780,22 +2083,23 @@ class City:
                     / 100,
                     "dumpsite": np.nan_to_num(row["waste_treatment_open_dump_percent"])
                     / 100,
+                    "controlled_dumpsite": np.nan_to_num(controlled_dumpsite_percent) / 100,
                 }
             elif all_nan_div and total_fill < 0.99:
-                if iso3 in defaults_2019.fraction_composted_country:
-                    compost_fraction = defaults_2019.fraction_composted_country[iso3]
+                if iso3 in defaults_2019.FRACTION_COMPOSTED_COUNTRY:
+                    compost_fraction = defaults_2019.FRACTION_COMPOSTED_COUNTRY[iso3]
                     self.diversion_defaults = True
-                elif region in defaults_2019.fraction_composted:
-                    compost_fraction = defaults_2019.fraction_composted[region]
+                elif region in defaults_2019.FRACTION_COMPOSTED:
+                    compost_fraction = defaults_2019.FRACTION_COMPOSTED[region]
                     self.diversion_defaults = True
                 else:
                     compost_fraction = 0.0
 
-                if iso3 in defaults_2019.fraction_incinerated_country:
-                    combustion_fraction = defaults_2019.fraction_incinerated_country[iso3]
+                if iso3 in defaults_2019.FRACTION_INCINERATED_COUNTRY:
+                    combustion_fraction = defaults_2019.FRACTION_INCINERATED_COUNTRY[iso3]
                     self.diversion_defaults = True
-                elif region in defaults_2019.fraction_incinerated:
-                    combustion_fraction = defaults_2019.fraction_incinerated[region]
+                elif region in defaults_2019.FRACTION_INCINERATED:
+                    combustion_fraction = defaults_2019.FRACTION_INCINERATED[region]
                     self.diversion_defaults = True
                 else:
                     combustion_fraction = 0.0
@@ -1812,6 +2116,7 @@ class City:
                     / 100,
                     "dumpsite": np.nan_to_num(row["waste_treatment_open_dump_percent"])
                     / 100,
+                    "controlled_dumpsite": np.nan_to_num(controlled_dumpsite_percent) / 100,
                 }
 
             # Third case to check: all landfills are nan, but diversions are not. Use defaults for landfills
@@ -1823,26 +2128,26 @@ class City:
                         "dumpsite": 0.0,
                     }
                 else:
-                    if iso3 in defaults_2019.fraction_open_dumped_country:
+                    if iso3 in defaults_2019.FRACTION_OPEN_DUMPED_COUNTRY:
                         split_fractions = {
                             "landfill_w_capture": 0.0,
-                            "landfill_wo_capture": defaults_2019.fraction_landfilled_country[
+                            "landfill_wo_capture": defaults_2019.FRACTION_LANDFILLED_COUNTRY[
                                 iso3
                             ],
-                            "dumpsite": defaults_2019.fraction_open_dumped_country[iso3],
+                            "dumpsite": defaults_2019.FRACTION_OPEN_DUMPED_COUNTRY[iso3],
                         }
                         self.landfill_split_defaults = True
-                    elif region in defaults_2019.fraction_open_dumped:
+                    elif region in defaults_2019.FRACTION_OPEN_DUMPED:
                         split_fractions = {
                             "landfill_w_capture": 0.0,
-                            "landfill_wo_capture": defaults_2019.fraction_landfilled[
+                            "landfill_wo_capture": defaults_2019.FRACTION_LANDFILLED[
                                 region
                             ],
-                            "dumpsite": defaults_2019.fraction_open_dumped[region],
+                            "dumpsite": defaults_2019.FRACTION_OPEN_DUMPED[region],
                         }
                         self.landfill_split_defaults = True
                     else:
-                        if site_type_defaults.landfill_is_default(iso3):
+                        if site_type_defaults.landfill_is_default(iso3, income_id):
                             split_fractions = {
                                 "landfill_w_capture": 0.0,
                                 "landfill_wo_capture": 1.0,
@@ -1855,6 +2160,7 @@ class City:
                                 "dumpsite": 1.0,
                             }
 
+            # decision: city-treatment-buckets
             # Fourth case to check: imported non-nan values in both landfills and diversions. Use the values.
             else:
                 split_fractions = {
@@ -1869,12 +2175,13 @@ class City:
                     / 100,
                     "dumpsite": np.nan_to_num(row["waste_treatment_open_dump_percent"])
                     / 100,
+                    "controlled_dumpsite": np.nan_to_num(controlled_dumpsite_percent) / 100,
                 }
 
             # Normalize landfills to 1
             split_total = sum([x for x in split_fractions.values()])
             if split_total == 0:
-                if site_type_defaults.landfill_is_default(iso3):
+                if site_type_defaults.landfill_is_default(iso3, income_id):
                     split_fractions = {
                         "landfill_w_capture": 0.0,
                         "landfill_wo_capture": 1.0,
@@ -1935,6 +2242,26 @@ class City:
                 sum(x for x in div_fractions_dict.values()) <= 1
             ), "Diversion fractions sum to more than 1"
             div_fractions = pd.DataFrame(div_fractions_dict, index=years)
+
+            # decision: composition-after-diversion
+            # The survey weighed the waste left after diversion, so add back what each
+            # pathway took; diverting from the result leaves the surveyed composition
+            # (before the rejects SWEET landfills too). mef_compost stays as worked out
+            # above: it depends only on food against green, which the add-back keeps,
+            # since every pathway that takes one takes the other.
+            if composition_after_diversion:
+                if self.waste_fractions_defaults:
+                    raise ValueError(
+                        f"{self.city_name}: composition_after_diversion was given, but "
+                        "the city has no usable composition of its own, so it takes "
+                        "the default, which is already what a city generates."
+                    )
+                generated = after_diversion.composition_before_diversion(
+                    waste_fractions.iloc[0].to_dict(),
+                    div_fractions_dict,
+                    self.div_components,
+                )
+                waste_fractions = pd.DataFrame(generated, index=years)
 
             # # Use IPCC defaults if no data
             # if s == 0:
@@ -2008,7 +2335,9 @@ class City:
             if non_compostable_not_targeted_total.isna().all():
                 non_compostable_not_targeted_total = pd.Series(0, index=years)
 
-            gas_capture_efficiency = pd.Series(0.6, index=years)
+            gas_capture_efficiency = pd.Series(
+                gas_capture.GAS_CAPTURE_EFFICIENCY["landfill"], index=years
+            )
 
             waste_mass = pd.Series(waste_mass, index=years)
 
@@ -2035,6 +2364,8 @@ class City:
                 landfill_w_capture=split_fractions_old["landfill_w_capture"],
                 landfill_wo_capture=split_fractions_old["landfill_wo_capture"],
                 dumpsite=split_fractions_old["dumpsite"],
+                # The default splits above name only the other three.
+                controlled_dumpsite=split_fractions_old.get("controlled_dumpsite", 0.0),
             )
 
             waste_masses_df = waste_fractions.multiply(waste_mass, axis=0)
@@ -2337,23 +2668,8 @@ class City:
         }
         # MCF by site type; see SWEET_python.mcf for the values and the depth rule.
         mcf_options = dict(mcf_defaults.MCF_BY_SITE_TYPE_NAME)
-        ox_options = {
-            "ox_nocap": {
-                "Sanitary Landfill": 0.1,
-                "Controlled Dumpsite": 0.05,
-                "Dumpsite": 0.0,
-            },
-            "ox_cap": {
-                "Sanitary Landfill": 0.22,
-                "Controlled Dumpsite": 0.1,
-                "Dumpsite": 0.0,
-            },
-        }
-        gas_eff_options = {
-            "Sanitary Landfill": 0.6,
-            "Controlled Dumpsite": 0.45,
-            "Dumpsite": 0.0,
-        }
+        ox_options = oxidation.OX_OPTIONS_BY_SITE_TYPE_NAME
+        gas_eff_options = gas_capture.GAS_CAPTURE_EFFICIENCY_BY_SITE_TYPE_NAME
         # No depth is available on this path. None means "unknown", which keeps
         # MCF at the uncategorised per-type value; it is not read as shallow.
         depth = None
@@ -2649,13 +2965,16 @@ class City:
             self.estimate_diversion_emissions(scenario=0)
             self.sum_landfill_emissions(scenario=0)
 
-    def site_only_estimate(self, row=None, pop_data=None):
+    def site_only_estimate(self, row=None, pop_data=None, income_id: Optional[str] = None):
         """
         For generating estimates for sites only
 
         Args:
             id (int): The ID of the site.
             df (DataFrame): The DataFrame containing site data.
+            income_id: The country's World Bank income group, for a site with no
+                recorded type (the shared site-type rule). SWEET holds no income
+                table; without one, only region and named countries decide.
 
         Returns:
             None
@@ -2767,29 +3086,14 @@ class City:
             "Controlled Dumpsite": 1,
             "Dumpsite": 2,
         }
-        ox_options = {
-            "ox_nocap": {
-                "Sanitary Landfill": 0.1,
-                "Controlled Dumpsite": 0.05,
-                "Dumpsite": 0.0,
-            },
-            "ox_cap": {
-                "Sanitary Landfill": 0.22,
-                "Controlled Dumpsite": 0.1,
-                "Dumpsite": 0.0,
-            },
-        }
-        gas_eff_options = {
-            "Sanitary Landfill": 0.6,
-            "Controlled Dumpsite": 0.45,
-            "Dumpsite": 0.0,
-        }
+        ox_options = oxidation.OX_OPTIONS_BY_SITE_TYPE_NAME
+        gas_eff_options = gas_capture.GAS_CAPTURE_EFFICIENCY_BY_SITE_TYPE_NAME
         # No depth is available on this path. None means "unknown", which keeps
         # MCF at the uncategorised per-type value; it is not read as shallow.
         depth = None
         site_type = row["Site Type"].values[0]
         if site_type not in get_site_type_idx.keys():
-            site_type = site_type_defaults.default_site_type(self.iso3)
+            site_type = site_type_defaults.default_site_type(self.iso3, income_id)
         site_type_idx = get_site_type_idx[site_type]
         city_params_dict = baseline.update_cityparams_dict()
         baseline.city_params_dict = city_params_dict
@@ -2808,12 +3112,7 @@ class City:
         if open_date < MODEL_START_YEAR:
             open_date = MODEL_START_YEAR
         close_date = row['Site Close Year'].fillna(MODEL_END_YEAR + 1).values[0]
-        fration_of_waste_vector = pd.Series(
-                0.0, index=self.years_range
-            )
-        # Sites accept waste in open years but not the closure year.
-        # decision: intake-ends-before-close-year
-        fration_of_waste_vector.loc[open_date:close_date-1] = 1.0
+        fration_of_waste_vector = _intake_years(self.years_range, open_date, close_date)
         new_landfill = Landfill(
             open_date=open_date,
             close_date=close_date,
@@ -3004,6 +3303,7 @@ class City:
         if isinstance(open_date, str):
             if open_date[-2:] == '.0':
                 open_date = int(open_date[:-2])
+            # decision: open-year-unknown
             elif open_date in ['NS', 'NSNSNSNS', 'NSNS', 'NO SABE', 'NO SUPO']:
                 open_date = MODEL_START_YEAR
             else:
@@ -3026,23 +3326,17 @@ class City:
                 close_date = int(close_date)
         else:
             if pd.isna(close_date) or close_date is None:
-                close_date = MODEL_END_YEAR
+                close_date = NEVER_CLOSES
             else:
                 close_date = int(close_date)
-        fraction_of_waste_vector = pd.Series(
-                0.0, index=self.years_range
-            )
-        # decision: intake-ends-before-close-year
-        fraction_of_waste_vector.loc[open_date:close_date-1] = 1.0
+        fraction_of_waste_vector = _intake_years(self.years_range, open_date, close_date)
         id = int(canonical_row['asset_identifier'])
         oxidation_series = _build_oxidation_series(
             oxidation_value, canonical_row, time_series_rows, self.years_range
         )
         # Baseline flaring destruction efficiency, set explicitly to the canonical default
         # (was unset -> fell to model_v2's internal default). No per-site source exists;
-        # mitigation raises it to 0.98/0.99 via _gccs_flaring (max/clip). Local import
-        # avoids the dst_common <-> city_params import cycle.
-        from SWEET_python.dst_common import DEFAULT_FLARE_EFFICIENCY
+        # mitigation raises it to 0.98/0.99 via _gccs_flaring (max/clip).
         # decision: flaring-uniform
         flaring_series = pd.Series(DEFAULT_FLARE_EFFICIENCY, index=self.years_range)
         new_landfill = Landfill(
@@ -3087,7 +3381,7 @@ class City:
         self.sum_landfill_emissions(scenario=0, trace_monthly=True)
 
         for landfill in baseline.landfills:
-            landfill.emissions = landfill.emissions.apply(self.convert_methane_m3_to_ton_co2e) / 28
+            landfill.emissions = landfill.emissions.apply(self.convert_methane_m3_to_ton_co2e) / GWP100_CH4
 
     def citysite_estimate_trace(self, canonical_row=None, time_series_rows=None, citysite_rows=None, pop_data=None):
         """
@@ -3234,6 +3528,7 @@ class City:
         if isinstance(open_date, str):
             if open_date[-2:] == '.0':
                 open_date = int(open_date[:-2])
+            # decision: open-year-unknown
             elif open_date in ['NS', 'NSNSNSNS', 'NSNS', 'NO SABE', 'NO SUPO']:
                 open_date = MODEL_START_YEAR
             else:
@@ -3256,7 +3551,7 @@ class City:
                 close_date = int(close_date)
         else:
             if pd.isna(close_date) or close_date is None:
-                close_date = MODEL_END_YEAR
+                close_date = NEVER_CLOSES
             else:
                 close_date = int(close_date)
 
@@ -3266,18 +3561,18 @@ class City:
         )
         # Baseline flaring destruction efficiency, set explicitly to the canonical default
         # (see site_only_estimate_trace). Applies to both the single- and multi-city
-        # landfill constructors below. Local import avoids the dst_common import cycle.
-        from SWEET_python.dst_common import DEFAULT_FLARE_EFFICIENCY
+        # landfill constructors below.
         # decision: flaring-uniform
         flaring_series = pd.Series(DEFAULT_FLARE_EFFICIENCY, index=self.years_range)
         baseline._singapore_k(advanced_baseline=True)
+        if isinstance(citysite_rows, pd.DataFrame):
+            # A site with one reported link-year arrives as one row, which takes the
+            # site's whole intake. Rows added for years sent elsewhere don't change that.
+            reported = citysite_rows[~_sent_elsewhere(citysite_rows)]
+            if len(reported) == 1:
+                citysite_rows = reported.iloc[0]
         if (citysite_rows is None) or (isinstance(citysite_rows, pd.Series)):
-            fraction_of_waste_vector = pd.Series(
-                    0.0, index=self.years_range
-                )
-            # Sites accept waste in open years but not the closure year.
-            # decision: intake-ends-before-close-year
-            fraction_of_waste_vector.loc[open_date:close_date-1] = 1.0
+            fraction_of_waste_vector = _intake_years(self.years_range, open_date, close_date)
             new_landfill = Landfill(
                 open_date=open_date,
                 close_date=close_date,
@@ -3308,76 +3603,10 @@ class City:
             # Calculate a fraction_of_waste_vector for each city's waste contribution to the site
             # Simulates different city sources to the same landfill by making virtual extra landfills
             cities_to_model = citysite_rows['city_id'].unique()
-            populations = citysite_rows.groupby('city_id')['city_population'].mean()
-            population_weights = populations / populations.sum()
-            # total_weights = {}
-            # for city_id in cities_to_model:
-            #     specific_city_df = citysite_rows[citysite_rows['city_id'] == city_id]
-            #     population_weight = population_weights[city_id]
-            #     long_term_avg_pct = specific_city_df['ctf_percent_of_waste_sent'].mean()
-            #     total_weight = long_term_avg_pct * population_weight
-            #     total_weights[city_id] = total_weight
-            # total_weights = pd.Series(total_weights) / 100
-            # total_weights /= total_weights.sum()
-            # # Go through and add real data on top of the average time series
-
-            # fraction_of_waste_vectors = {}
-            # for city_id in cities_to_model:
-            #     fraction_of_waste_vectors[city_id] = pd.Series(total_weights[city_id], index=self.years_range)
-            # fraction_of_waste_df = pd.DataFrame(fraction_of_waste_vectors)
-
-            # for city_id in cities_to_model:
-            #     specific_city_df = citysite_rows[citysite_rows['city_id'] == city_id]
-            #     population_weight = population_weights[city_id]
-            #     pct_sent_annual = specific_city_df.groupby('ctf_year')['ctf_percent_of_waste_sent'].mean() / 100
-            #     pct_sent_mean = pct_sent_annual.mean()
-            #     diffs = (pct_sent_annual - pct_sent_mean)
-            #     fraction_of_waste_df.loc[pct_sent_annual.index, city_id] += diffs.values * population_weight
-            #     fraction_of_waste_df.loc[pct_sent_annual.index, ~city_id] -= diffs.values * population_weight
-
-            # 1) Population weights per city (pick how you choose the city population)
-            # If you have city_population_year, use the latest per city:
-            pop = (citysite_rows.sort_values('city_population_year')
-                                .groupby('city_id')['city_population'].last())
-            # Otherwise, your .mean() is OK:
-            # pop = citysite_rows.groupby('city_id')['city_population'].mean()
-
-            pop = pop.dropna()
-            pop_w = pop / pop.sum()                         # weights sum to 1
-
-            # 2) Average % sent per city (as fraction 0..1)
-            avg_pct = (citysite_rows.groupby('city_id')['ctf_percent_of_waste_sent']
-                    .mean().div(100.0))
-            avg_pct = avg_pct.reindex(pop_w.index).fillna(0.0)
-
-            # 3) Observed % by (year, city) pivot (as fraction 0..1)
-            obs = (citysite_rows.groupby(['ctf_year','city_id'])['ctf_percent_of_waste_sent']
-                .mean().div(100.0)).unstack('city_id')
-
-            # Align to your target years and city set
-            obs = obs.reindex(index=self.years_range, columns=pop_w.index)
-
-            # 4) Fill missing observations with that city's average
-            P = obs.fillna(avg_pct)                          # per-year, per-city percent-to-this-landfill
-
-            # 5) Convert to shares of *landfill inflow* using population proxy and renormalize each year
-            W = P.mul(pop_w, axis=1)                         # weight_i,t = pop_w_i * pct_i,t
-            # row_sums = W.sum(axis=1)
-            # # Identify years with no information (sum == 0 or all NaN)
-            # zero_or_nan_rows = row_sums.isna() | (np.isclose(row_sums, 0.0))
-            # if zero_or_nan_rows.any():
-            #     # Fill those years with population weights so rows still sum to 1
-            #     # Ensure pop_w aligns to columns
-            #     pop_w_aligned = pop_w.reindex(W.columns).fillna(0.0)
-            #     # Assign the same weights across the problematic rows
-            #     W.loc[zero_or_nan_rows, :] = pop_w_aligned
-            fraction_of_waste_df = W.div(W.sum(axis=1), axis=0).fillna(0.0)
-            # Sites accept waste in open years but not the closure year. These
-            # per-city fractions are the only deposition gate for the virtual
+            fraction_of_waste_df = _city_shares_of_site(citysite_rows, self.years_range)
+            # These per-city fractions are the only deposition gate for the virtual
             # landfills below, so zero them outside the operating window.
-            operating_years = pd.Series(False, index=self.years_range)
-            # decision: intake-ends-before-close-year
-            operating_years.loc[open_date:close_date-1] = True
+            operating_years = _intake_years(self.years_range, open_date, close_date) > 0
             fraction_of_waste_df.loc[~operating_years] = 0.0
             baseline.fraction_of_waste_df = fraction_of_waste_df
 
@@ -3424,7 +3653,7 @@ class City:
         self.sum_landfill_emissions(scenario=0, trace_monthly=True)
 
         for landfill in baseline.landfills:
-            landfill.emissions = landfill.emissions.apply(self.convert_methane_m3_to_ton_co2e) / 28
+            landfill.emissions = landfill.emissions.apply(self.convert_methane_m3_to_ton_co2e) / GWP100_CH4
 
     def import_basics(self, row) -> None:
         """
@@ -3440,7 +3669,7 @@ class City:
         data_source = row["population_data_source"]
         self.country = row["country"]
         self.iso3 = row["iso"]
-        self.region = defaults_2019.region_lookup[self.country]
+        self.region = defaults_2019.REGION_LOOKUP[self.country]
         year_of_data_pop = row["population_year"]
         assert np.isnan(year_of_data_pop) == False, "Population year is missing"
         year_of_data_msw = row["msw_collected_year"]
@@ -3485,13 +3714,14 @@ class City:
         if waste_mass_load != waste_mass_load:
             # Use per capita default
             waste_mass_defaults = True
-            if self.iso3 in defaults_2019.msw_per_capita_country:
-                waste_per_capita = defaults_2019.msw_per_capita_country[self.iso3]
-                year_of_data_msw = 2019
+            if self.iso3 in defaults_2019.MSW_PER_CAPITA_COUNTRY:
+                waste_per_capita = defaults_2019.MSW_PER_CAPITA_COUNTRY[self.iso3]
             else:
-                waste_per_capita = defaults_2019.msw_per_capita_defaults[self.region]
-                year_of_data_msw = 2019
+                waste_per_capita = defaults_2019.MSW_PER_CAPITA_DEFAULTS[self.region]
             waste_mass_load = waste_per_capita * population / 1000 * 365
+            # A rate times this population is already the population year's
+            # waste, so the year adjustment below must not move it again.
+            year_of_data_msw = int(year_of_data_pop)
 
         # Subtract mass that is informally collected
         # self.informal_fraction = np.nan_to_num(row['percent_informal_sector_percent_collected_by_informal_sector_percent']) / 100
@@ -3567,58 +3797,17 @@ class City:
 
         try:
             # Calculate MEF for compost -- emissions from composted waste
-            mef_compost = (
-                (
-                    0.0055
-                    * waste_fractions["food"]
-                    / (waste_fractions["food"] + waste_fractions["green"])
-                    + 0.0139
-                    * waste_fractions["green"]
-                    / (waste_fractions["food"] + waste_fractions["green"])
-                )
-                * 1.1023
-                * 0.7
-            )  # / 28
+            mef_compost = defaults_2019.compost_emission_factor(waste_fractions["food"], waste_fractions["green"])
             mef_compost = mef_compost.at[2000]
         except:
             mef_compost = 0
 
         # Model components
-        self.components = WasteTypeSet(
-            ["food", "green", "wood", "paper_cardboard", "textiles"]
-        )
-        self.compost_components = WasteTypeSet(
-            ["food", "green", "wood", "paper_cardboard"]
-        )  # Double check we don't want to include paper
-        self.anaerobic_components = WasteTypeSet(
-            ["food", "green", "wood", "paper_cardboard"]
-        )
-        self.combustion_components = WasteTypeSet(
-            [
-                "food",
-                "green",
-                "wood",
-                "paper_cardboard",
-                "textiles",
-                "plastic",
-                "rubber",
-                "metal",
-                "glass",
-                "other",
-            ]
-        )
-        self.recycling_components = WasteTypeSet(
-            [
-                "wood",
-                "paper_cardboard",
-                "textiles",
-                "plastic",
-                "rubber",
-                "metal",
-                "glass",
-                "other",
-            ]
-        )
+        self.components = WasteTypeSet(DEGRADABLE_TYPES)
+        self.compost_components = DIVERSION_ELIGIBILITY["compost"]  # Double check we don't want to include paper
+        self.anaerobic_components = DIVERSION_ELIGIBILITY["anaerobic"]
+        self.combustion_components = DIVERSION_ELIGIBILITY["combustion"]
+        self.recycling_components = DIVERSION_ELIGIBILITY["recycling"]
 
         self.div_components = {}
         self.div_components["compost"] = self.compost_components
@@ -3673,12 +3862,20 @@ class City:
             self.iso3 = canonical_row["iso3_country"]
             iso3s = pd.read_csv(defaults_2019._find_iso3_csv())
             self.country = iso3s[iso3s['iso3'] == self.iso3]['name'].values[0]
-            self.region = defaults_2019.region_lookup[self.country]
+            self.region = defaults_2019.REGION_LOOKUP[self.country]
             population = 100
 
             # WPP2024 per-year population series for this country (None -> the
             # frozen-CAGR growth_rate_* scalars are used instead).
             population_series = _population_series_from_pop_data(pop_data, self.iso3)
+            # Climate TRACE may hand in the site's nearby city's population. Where it does,
+            # the site grows with that city, and with the country's shape outside the
+            # city's years (population.city_population_series).
+            city_series = city_population_series(
+                parse_city_population(canonical_row.get("city_population_by_year")), population_series
+            )
+            if city_series is not None:
+                population_series = city_series
             # True once waste_generated already carries population growth (the
             # multi-row path bakes it into the projected series below), so the
             # later WasteGeneratedDF.create must not apply growth a second time.
@@ -3695,7 +3892,7 @@ class City:
                 if np.isnan(year_of_data_msw):
                     close_date = canonical_row['site_close_year']
                     if not np.isnan(close_date) and close_date < general_reference_year:
-                        year_of_data_msw = close_date - 1
+                        year_of_data_msw = close_date
                     else:
                         year_of_data_msw = general_reference_year
                 year_of_data_pop = year_of_data_msw
@@ -3707,11 +3904,11 @@ class City:
                 waste_mass_load = float(canonical_row['annual_incoming_waste'])  # unit is tons
                 if np.isnan(waste_mass_load):
                     waste_mass_defaults = True
-                    if self.iso3 in defaults_2019.msw_per_capita_country:
-                        waste_per_capita = defaults_2019.msw_per_capita_country[self.iso3]
+                    if self.iso3 in defaults_2019.MSW_PER_CAPITA_COUNTRY:
+                        waste_per_capita = defaults_2019.MSW_PER_CAPITA_COUNTRY[self.iso3]
                         year_of_data_msw = 2019
                     else:
-                        waste_per_capita = defaults_2019.msw_per_capita_defaults[self.region]
+                        waste_per_capita = defaults_2019.MSW_PER_CAPITA_DEFAULTS[self.region]
                         year_of_data_msw = 2019
                     waste_mass_load = waste_per_capita * population / 1000 * 365
                 waste_per_capita = waste_mass_load * 1000 / population / 365
@@ -3733,18 +3930,6 @@ class City:
                 waste_mass_defaults = False
                 year_of_data_msw = time_series_rows['incoming_waste_year'].max()
 
-                # Get rows with incoming_waste_year >= 2010
-                recent_rows = time_series_rows[time_series_rows['incoming_waste_year'] >= 2010]
-
-                if len(recent_rows) > 0:
-                    # Calculate average annual incoming waste for recent years
-                    avg_annual_waste = recent_rows['annual_incoming_waste'].mean()
-                else:
-                    # Fallback if no recent data
-                    avg_annual_waste = time_series_rows['annual_incoming_waste'].mean()
-                if np.isnan(avg_annual_waste):
-                    avg_annual_waste = canonical_row['annual_incoming_waste']
-
                 # Get growth rates
                 growth_rate_historic = pop_data.at[self.iso3, 'growth_rate_historic']
                 growth_rate_future = pop_data.at[self.iso3, 'growth_rate_future']
@@ -3752,37 +3937,24 @@ class City:
                 # Create time series from 1990 to 2050
                 years = np.arange(MODEL_START_YEAR, MODEL_END_YEAR + 1)
 
-                # Anchor the projection at the data year (the latest observed waste
-                # year), the SAME pivot the single-row path uses -- so the two paths
-                # agree instead of differing by a 2020-vs-data-year offset. Fall back
-                # to 2020 only when the data year is unknown.
-                if pd.isna(year_of_data_msw):
-                    baseline_year = 2020
-                else:
-                    baseline_year = int(year_of_data_msw)
+                # Growth factors relative to the latest observed waste year (2020 when
+                # unknown). With a WPP series this is P(year)/P(pivot) -- the UN's
+                # decelerating trajectory; without one it is the frozen CAGR
+                # (growth_rate_future forward, growth_rate_historic backward).
+                pivot = 2020 if pd.isna(year_of_data_msw) else int(year_of_data_msw)
 
-                # Project the average waste around the baseline year by population
-                # growth. With a WPP series this is P(year)/P(baseline_year) -- the
-                # UN's decelerating trajectory; without one it is the frozen CAGR
-                # (growth_rate_future forward, growth_rate_historic backward), which
-                # growth_factors_for_years reproduces exactly around a single pivot.
-                growth_factors = growth_factors_for_years(
+                def growth_factor(at_years):
+                    return growth_factors_for_years(
+                        at_years, pivot, growth_rate_historic, growth_rate_future, population_series,
+                    )
+
+                waste_series = _site_intake_series(
+                    time_series_rows['incoming_waste_year'],
+                    time_series_rows['annual_incoming_waste'],
                     years,
-                    baseline_year,
-                    growth_rate_historic,
-                    growth_rate_future,
-                    population_series,
+                    growth_factor,
+                    canonical_row['annual_incoming_waste'],
                 )
-                waste_series = avg_annual_waste * growth_factors
-
-                # Overwrite with actual data where available
-                for _, data_row in time_series_rows.iterrows():
-                    if not pd.isna(data_row['incoming_waste_year']):
-                        year_idx = int(data_row['incoming_waste_year']) - MODEL_START_YEAR
-                        if 0 <= year_idx < len(waste_series):
-                            val = data_row['annual_incoming_waste']
-                            if not np.isnan(val):
-                                waste_series[year_idx] = val
 
                 # Store the time series. This series already carries population
                 # growth, so the later WasteGeneratedDF.create must not re-apply it
@@ -4003,58 +4175,17 @@ class City:
 
             try:
                 # Calculate MEF for compost -- emissions from composted waste
-                mef_compost = (
-                    (
-                        0.0055
-                        * waste_fractions["food"]
-                        / (waste_fractions["food"] + waste_fractions["green"])
-                        + 0.0139
-                        * waste_fractions["green"]
-                        / (waste_fractions["food"] + waste_fractions["green"])
-                    )
-                    * 1.1023
-                    * 0.7
-                )  # / 28
+                mef_compost = defaults_2019.compost_emission_factor(waste_fractions["food"], waste_fractions["green"])
                 mef_compost = mef_compost.at[2000]
             except:
                 mef_compost = 0
 
             # Model components
-            self.components = WasteTypeSet(
-                ["food", "green", "wood", "paper_cardboard", "textiles"]
-            )
-            self.compost_components = WasteTypeSet(
-                ["food", "green", "wood", "paper_cardboard"]
-            )  # Double check we don't want to include paper
-            self.anaerobic_components = WasteTypeSet(
-                ["food", "green", "wood", "paper_cardboard"]
-            )
-            self.combustion_components = WasteTypeSet(
-                [
-                    "food",
-                    "green",
-                    "wood",
-                    "paper_cardboard",
-                    "textiles",
-                    "plastic",
-                    "rubber",
-                    "metal",
-                    "glass",
-                    "other",
-                ]
-            )
-            self.recycling_components = WasteTypeSet(
-                [
-                    "wood",
-                    "paper_cardboard",
-                    "textiles",
-                    "plastic",
-                    "rubber",
-                    "metal",
-                    "glass",
-                    "other",
-                ]
-            )
+            self.components = WasteTypeSet(DEGRADABLE_TYPES)
+            self.compost_components = DIVERSION_ELIGIBILITY["compost"]  # Double check we don't want to include paper
+            self.anaerobic_components = DIVERSION_ELIGIBILITY["anaerobic"]
+            self.combustion_components = DIVERSION_ELIGIBILITY["combustion"]
+            self.recycling_components = DIVERSION_ELIGIBILITY["recycling"]
 
             self.div_components = {}
             self.div_components["compost"] = self.compost_components
@@ -4112,7 +4243,7 @@ class City:
             data_source_waste = canonical_row['Data Source: Waste'].values[0]
             self.country = canonical_row["Country"].values[0]
             self.iso3 = canonical_row["Country ISO3"].values[0]
-            self.region = defaults_2019.region_lookup[self.country]
+            self.region = defaults_2019.REGION_LOOKUP[self.country]
             year_of_data_pop = 2025 #row["population_year"]
             assert np.isnan(year_of_data_pop) == False, "Population year is missing"
             try:
@@ -4261,11 +4392,11 @@ class City:
             )  # unit is tons
             if np.isnan(waste_mass_load):
                 waste_mass_defaults = True
-                if self.iso3 in defaults_2019.msw_per_capita_country:
-                    waste_per_capita = defaults_2019.msw_per_capita_country[self.iso3]
+                if self.iso3 in defaults_2019.MSW_PER_CAPITA_COUNTRY:
+                    waste_per_capita = defaults_2019.MSW_PER_CAPITA_COUNTRY[self.iso3]
                     year_of_data_msw = 2019
                 else:
-                    waste_per_capita = defaults_2019.msw_per_capita_defaults[self.region]
+                    waste_per_capita = defaults_2019.MSW_PER_CAPITA_DEFAULTS[self.region]
                     year_of_data_msw = 2019
                 waste_mass_load = waste_per_capita * population / 1000 * 365
             waste_per_capita = waste_mass_load * 1000 / population / 365
@@ -4296,58 +4427,17 @@ class City:
 
             try:
                 # Calculate MEF for compost -- emissions from composted waste
-                mef_compost = (
-                    (
-                        0.0055
-                        * waste_fractions["food"]
-                        / (waste_fractions["food"] + waste_fractions["green"])
-                        + 0.0139
-                        * waste_fractions["green"]
-                        / (waste_fractions["food"] + waste_fractions["green"])
-                    )
-                    * 1.1023
-                    * 0.7
-                )  # / 28
+                mef_compost = defaults_2019.compost_emission_factor(waste_fractions["food"], waste_fractions["green"])
                 mef_compost = mef_compost.at[2000]
             except:
                 mef_compost = 0
 
             # Model components
-            self.components = WasteTypeSet(
-                ["food", "green", "wood", "paper_cardboard", "textiles"]
-            )
-            self.compost_components = WasteTypeSet(
-                ["food", "green", "wood", "paper_cardboard"]
-            )  # Double check we don't want to include paper
-            self.anaerobic_components = WasteTypeSet(
-                ["food", "green", "wood", "paper_cardboard"]
-            )
-            self.combustion_components = WasteTypeSet(
-                [
-                    "food",
-                    "green",
-                    "wood",
-                    "paper_cardboard",
-                    "textiles",
-                    "plastic",
-                    "rubber",
-                    "metal",
-                    "glass",
-                    "other",
-                ]
-            )
-            self.recycling_components = WasteTypeSet(
-                [
-                    "wood",
-                    "paper_cardboard",
-                    "textiles",
-                    "plastic",
-                    "rubber",
-                    "metal",
-                    "glass",
-                    "other",
-                ]
-            )
+            self.components = WasteTypeSet(DEGRADABLE_TYPES)
+            self.compost_components = DIVERSION_ELIGIBILITY["compost"]  # Double check we don't want to include paper
+            self.anaerobic_components = DIVERSION_ELIGIBILITY["anaerobic"]
+            self.combustion_components = DIVERSION_ELIGIBILITY["combustion"]
+            self.recycling_components = DIVERSION_ELIGIBILITY["recycling"]
 
             self.div_components = {}
             self.div_components["compost"] = self.compost_components
@@ -4409,23 +4499,23 @@ class City:
         # First case to check: all diversions and landfills are 0. Use defaults.
         diversion_defaults = False
         if np.isnan(compost_fraction):
-            if self.iso3 in defaults_2019.fraction_composted_country:
-                compost_fraction = defaults_2019.fraction_composted_country[self.iso3]
+            if self.iso3 in defaults_2019.FRACTION_COMPOSTED_COUNTRY:
+                compost_fraction = defaults_2019.FRACTION_COMPOSTED_COUNTRY[self.iso3]
                 diversion_defaults = True
-            elif self.region in defaults_2019.fraction_composted:
-                compost_fraction = defaults_2019.fraction_composted[self.region]
+            elif self.region in defaults_2019.FRACTION_COMPOSTED:
+                compost_fraction = defaults_2019.FRACTION_COMPOSTED[self.region]
                 diversion_defaults = True
             else:
                 compost_fraction = 0.0
 
         if np.isnan(combustion_fraction):
-            if self.iso3 in defaults_2019.fraction_incinerated_country:
-                combustion_fraction = defaults_2019.fraction_incinerated_country[
+            if self.iso3 in defaults_2019.FRACTION_INCINERATED_COUNTRY:
+                combustion_fraction = defaults_2019.FRACTION_INCINERATED_COUNTRY[
                     self.iso3
                 ]
                 diversion_defaults = True
-            elif self.region in defaults_2019.fraction_incinerated:
-                combustion_fraction = defaults_2019.fraction_incinerated[self.region]
+            elif self.region in defaults_2019.FRACTION_INCINERATED:
+                combustion_fraction = defaults_2019.FRACTION_INCINERATED[self.region]
                 diversion_defaults = True
             else:
                 combustion_fraction = 0.0
@@ -4685,11 +4775,12 @@ class City:
         city_params_dict = self.update_cityparams_dict(city_parameters)
 
         if not advanced_baseline and not advanced_dst:
+            # decision: city-shares-constant
             landfill_w_capture = Landfill(
                 open_date=MODEL_START_YEAR,
                 close_date=MODEL_END_YEAR,
                 site_type="landfill",
-                mcf=pd.Series(1, index=years),
+                mcf=pd.Series(mcf_defaults.MCF_MANAGED_ANAEROBIC, index=years),
                 city_params_dict=city_params_dict,
                 city_instance_attrs=city_parameters.city_instance_attrs,
                 landfill_index=0,
@@ -4701,7 +4792,7 @@ class City:
                 open_date=MODEL_START_YEAR,
                 close_date=MODEL_END_YEAR,
                 site_type="landfill",
-                mcf=pd.Series(1, index=years),
+                mcf=pd.Series(mcf_defaults.MCF_MANAGED_ANAEROBIC, index=years),
                 city_params_dict=city_params_dict,
                 city_instance_attrs=city_parameters.city_instance_attrs,
                 landfill_index=1,
@@ -4724,13 +4815,30 @@ class City:
                 gas_capture=False,
                 fraction_of_waste_vector=pd.Series(city_parameters.split_fractions.dumpsite, index=years),
             )
+            # Last, so the first three keep the places the DST levers index them by.
+            # Like the dumpsite it has no depth, so it takes the uncategorised MCF,
+            # an open dump's too (see SWEET_python.mcf); its cover oxidises more
+            # than an open dump's (SWEET_python.oxidation).
+            controlled_dumpsite = Landfill(
+                open_date=MODEL_START_YEAR,
+                close_date=MODEL_END_YEAR,
+                site_type="controlled_dumpsite",
+                mcf=pd.Series(mcf_defaults.MCF_UNCATEGORISED, index=years),
+                city_params_dict=city_params_dict,
+                city_instance_attrs=city_parameters.city_instance_attrs,
+                landfill_index=CONTROLLED_DUMPSITE_LANDFILL,
+                fraction_of_waste=city_parameters.split_fractions.controlled_dumpsite,
+                gas_capture=False,
+                # Stated, as for the landfill without capture: left blank, Landfill
+                # would take a controlled dump's default with capture (45%).
+                gas_capture_efficiency=0.0,
+                fraction_of_waste_vector=pd.Series(
+                    city_parameters.split_fractions.controlled_dumpsite, index=years
+                ),
+            )
 
-            landfills = [landfill_w_capture, landfill_wo_capture, dumpsite]
-            non_zero_landfills = [
-                x
-                for x in [landfill_w_capture, landfill_wo_capture, dumpsite]
-                if x.fraction_of_waste > 0
-            ]
+            landfills = [landfill_w_capture, landfill_wo_capture, dumpsite, controlled_dumpsite]
+            non_zero_landfills = [x for x in landfills if x.fraction_of_waste > 0]
 
             city_parameters.landfills = landfills
             city_parameters.non_zero_landfills = non_zero_landfills
@@ -4952,6 +5060,7 @@ class City:
         precipitation: float,
         temperature: float,
         population_series: Optional[pd.Series] = None,
+        income_id: Optional[str] = None,
     ) -> None:
         """
         Initializes the baseline scenario with given parameters for a blank/custom city.
@@ -4964,6 +5073,9 @@ class City:
                 out once by country_population_trajectory and stored. The city's waste
                 grows along it instead of along SWEET's own table. Only its shape
                 counts: the city's waste is set by ``population``.
+            income_id (str): the country's World Bank income group, from the caller,
+                for the disposal split's last fallback
+                (``defaults_2019.disposal_split_for``). SWEET holds no income table.
 
         Returns:
             None
@@ -4975,7 +5087,7 @@ class City:
         except LookupError:
             raise ValueError(f"Country '{country}' not found.")
 
-        region = defaults_2019.region_lookup_iso3.get(iso3)
+        region = defaults_2019.REGION_LOOKUP_ISO3.get(iso3)
         if region is None:
             raise ValueError(f"Region for ISO3 code '{iso3}' not found.")
 
@@ -4987,8 +5099,9 @@ class City:
         growth_rate_future = FALLBACK_GROWTH_RATE_FUTURE
 
         # Calculate waste per capita
-        waste_per_capita = defaults_2019.msw_per_capita_country.get(
-            iso3, defaults_2019.msw_per_capita_defaults.get(region, 0)
+        # decision: waste-per-capita-default
+        waste_per_capita = defaults_2019.MSW_PER_CAPITA_COUNTRY.get(
+            iso3, defaults_2019.MSW_PER_CAPITA_DEFAULTS.get(region, 0)
         )
         waste_mass = waste_per_capita * population / 1000 * 365  # in tons/year
 
@@ -5009,19 +5122,12 @@ class City:
         try:
             food_frac = waste_fractions_normalized["food"]
             green_frac = waste_fractions_normalized["green"]
-            mef_compost = (
-                (
-                    0.0055 * food_frac / (food_frac + green_frac)
-                    + 0.0139 * green_frac / (food_frac + green_frac)
-                )
-                * 1.1023
-                * 0.7
-            )
+            mef_compost = defaults_2019.compost_emission_factor(food_frac, green_frac)
         except:
             mef_compost = 0.0
 
         # Get decomposition rates
-        ks = defaults_2019.k_defaults.get(precip_zone, None)
+        ks = defaults_2019.K_DEFAULTS.get(precip_zone, None)
         ks = DecompositionRates(
             food=pd.Series(ks.get("food", 0.0), index=years),
             green=pd.Series(ks.get("green", 0.0), index=years),
@@ -5033,7 +5139,7 @@ class City:
         # Determine waste split fractions, as the cities table does for a city
         # with no landfill data
         split_fractions = SplitFractions(
-            **defaults_2019.disposal_split_for(iso3, region)
+            **defaults_2019.disposal_split_for(iso3, region, income_id)
         )
 
         # Instantiate landfill objects
@@ -5052,11 +5158,12 @@ class City:
         city_params_dict = {}  # Define appropriately or pass as needed
 
         # Diversion fractions
-        compost_frac = defaults_2019.fraction_composted_country.get(
-            iso3, defaults_2019.fraction_composted.get(region, 0.0)
+        # decision: diversion-defaults
+        compost_frac = defaults_2019.FRACTION_COMPOSTED_COUNTRY.get(
+            iso3, defaults_2019.FRACTION_COMPOSTED.get(region, 0.0)
         )
-        combustion_frac = defaults_2019.fraction_incinerated_country.get(
-            iso3, defaults_2019.fraction_incinerated.get(region, 0.0)
+        combustion_frac = defaults_2019.FRACTION_INCINERATED_COUNTRY.get(
+            iso3, defaults_2019.FRACTION_INCINERATED.get(region, 0.0)
         )
 
         # Create DataFrame with the same values for all years
@@ -5127,7 +5234,7 @@ class City:
             non_compostable_not_targeted_total = pd.Series(0, index=years)
 
         # Create gas_capture_efficiency Series
-        gas_capture_efficiency_value = 0.6
+        gas_capture_efficiency_value = gas_capture.GAS_CAPTURE_EFFICIENCY["landfill"]
         gas_capture_efficiency_series = pd.Series(
             gas_capture_efficiency_value, index=years_range
         )
@@ -5317,7 +5424,7 @@ class City:
         except LookupError:
             raise ValueError(f"Country '{country}' not found.")
 
-        region = defaults_2019.region_lookup_iso3.get(iso3)
+        region = defaults_2019.REGION_LOOKUP_ISO3.get(iso3)
         if region is None:
             raise ValueError(f"Region for ISO3 code '{iso3}' not found.")
 
@@ -5361,14 +5468,7 @@ class City:
             # 0 is food, 1 is green
             food_frac = waste_fractions.baseline[0]
             green_frac = waste_fractions.baseline[1]
-            mef_compost = (
-                (
-                    0.0055 * food_frac / (food_frac + green_frac)
-                    + 0.0139 * green_frac / (food_frac + green_frac)
-                )
-                * 1.1023
-                * 0.7
-            )
+            mef_compost = defaults_2019.compost_emission_factor(food_frac, green_frac)
         except:
             mef_compost = 0.0
 
@@ -5425,12 +5525,7 @@ class City:
                 / fraction_compostable_types
                 for x in self.div_components["compost"]
             }
-            non_compostable_not_targeted = {
-                "food": 0.1,
-                "green": 0.05,
-                "wood": 0.05,
-                "paper_cardboard": 0.1,
-            }
+            non_compostable_not_targeted = NON_COMPOSTABLE_NOT_TARGETED
             non_compostable_not_targeted_total = sum(
                 [
                     non_compostable_not_targeted[x] * compost_waste_fractions[x]
@@ -5668,11 +5763,15 @@ class City:
         else:
             parameters = self.scenario_parameters[scenario - 1]
 
+        # Two units on purpose, as in the SWEET Excel: mef_compost is already
+        # t CO2e per tonne (see advanced_dst_city._mef_compost), mef_anaerobic is
+        # t CH4 per tonne and takes the GWP here. sum_landfill_emissions divides
+        # the total by 28, so both come out as methane.
         compost_emissions = parameters.divs_df.compost * parameters.mef_compost
         anaerobic_emissions = (
             parameters.divs_df.anaerobic
-            * defaults_2019.mef_anaerobic
-            * defaults_2019.ch4_to_co2e
+            * defaults_2019.MEF_ANAEROBIC
+            * defaults_2019.CH4_TO_CO2E
         )
 
         parameters.organic_emissions = compost_emissions.add(
@@ -5705,7 +5804,7 @@ class City:
                 x.emissions.reindex(years_union, fill_value=0).map(
                     self.convert_methane_m3_to_ton_co2e
                 )
-                / 28
+                / GWP100_CH4
                 for x in valid_landfills
             ]
         elif simple:
@@ -5720,7 +5819,7 @@ class City:
                 x.emissions.reindex(years_union, fill_value=0).map(
                     self.convert_methane_m3_to_ton_co2e
                 )
-                / 28
+                / GWP100_CH4
                 for x in parameters.landfills
             ]
         else:
@@ -5735,7 +5834,7 @@ class City:
                 x.emissions.reindex(years_union, fill_value=0).map(
                     self.convert_methane_m3_to_ton_co2e
                 )
-                / 28
+                / GWP100_CH4
                 for x in parameters.landfills
             ]
 
@@ -5762,7 +5861,7 @@ class City:
             organic_emissions.reindex(
                 columns=summed_landfill_emissions.columns, fill_value=0
             )
-            / 28
+            / GWP100_CH4
         )
 
         # Repeat with addition of diverted waste emissions
@@ -5871,6 +5970,9 @@ class City:
                 waste_fractions=waste_fractions_instance,
                 scenario=scenario,
             )
+            self._record_capped_incineration(
+                parameters, diversion_fractions_instance.combustion
+            )
 
             return
 
@@ -5968,6 +6070,9 @@ class City:
                     waste_fractions=waste_fractions_instance,
                     scenario=scenario,
                     corresponding_year=corresponding_year,
+                )
+                self._record_capped_incineration(
+                    parameters, diversion_fractions_instance.combustion, year_range
                 )
 
                 # Populate the DataFrames for all years in the range
@@ -6277,6 +6382,31 @@ class City:
 
             return
 
+    # decision: diversion-eligibility
+    @staticmethod
+    def _record_capped_incineration(parameters, burned: float, years=None) -> None:
+        """Record the incineration `mass_checker_math` burned as the city's share.
+
+        A share can be more than the burnable waste left: data that counts the metal
+        and glass sent to the incinerator, or a site tool's incinerator taking all it
+        is sent. `mass_checker_math` then burns all the burnable waste left, and the
+        city's incineration is that, so what a caller reads, and what
+        `_calculate_diverted_masses` multiplies, is what was burned. A share that
+        fitted is left alone.
+        """
+        from SWEET_python.dst_allocation import ACCEPT_TOLERANCE
+
+        fractions = parameters.div_fractions
+        if isinstance(fractions, pd.DataFrame):
+            rows = fractions.index if years is None else fractions.index.intersection(list(years))
+            column = fractions.loc[rows, "combustion"]
+            if (column > burned + ACCEPT_TOLERANCE).any():
+                fractions.loc[rows, "combustion"] = burned
+        elif isinstance(getattr(fractions, "combustion", None), (int, float)):
+            if fractions.combustion > burned + ACCEPT_TOLERANCE:
+                fractions.combustion = burned
+
+    # decision: diversion-split
     def mass_checker_math(
         self,
         div_fractions: DiversionFractions,
@@ -6297,210 +6427,165 @@ class City:
         Returns:
             tuple: A tuple containing adjusted diversion constituents, input problems, divs, and div component fractions.
         """
-        components_multiplied_through = {}
-        for div in div_component_fractions.model_dump().keys():
-            components_multiplied_through[div] = {}
-            for waste in getattr(div_component_fractions, div).model_dump().keys():
-                components_multiplied_through[div][waste] = getattr(
-                    div_fractions, div
-                ) * getattr(getattr(div_component_fractions, div), waste)
-
-        net = {}
-        negative_catcher = False
-        for waste in waste_fractions.model_dump().keys():
-            s = sum(
-                components_multiplied_through[div].get(waste, 0)
-                for div in div_fractions.model_dump().keys()
-            )
-            net[waste] = getattr(waste_fractions, waste) - s
-            if net[waste] < -1e-5:
-                negative_catcher = True
-
-        # Under-delivery: a requested treatment whose proportional component
-        # fractions don't actually sum to its target (e.g. an empty/insufficient
-        # eligible pool -> 0-ton "silent accept"). Such cases must NOT take the
-        # happy path; route them through the solver, which reallocates or raises.
-        under_delivery = any(
-            np.abs(
-                getattr(div_fractions, div)
-                - sum(components_multiplied_through[div].values())
-            )
-            > 1e-5
-            for div in div_fractions.model_dump().keys()
-        )
-
-        if (not negative_catcher) and (not under_delivery):
-            # divs = self._divs_from_component_fractions(div_fractions, div_component_fractions, scenario=scenario)
-            # parameters.divs = divs
-            adjusted_diversion_constituents = False
-            input_problems = False
-            divs = self._divs_from_component_fractions(
-                div_fractions,
-                div_component_fractions,
-                scenario=scenario,
-                advanced=True,
-                year=corresponding_year,
-            )
-            return (
-                adjusted_diversion_constituents,
-                input_problems,
-                divs,
-                div_component_fractions,
-            )
-
-        # --- Robust diversion allocation (replaces the legacy redistribution) ---
-        # The old guard-ladder + redistribution loop that lived here falsely
-        # rejected many *feasible* slider combinations, silently accepted some
-        # impossible ones (diverting 0 tons), and could crash on a bare assert.
-        # It is replaced by an exact min-cost max-flow allocation of the three
-        # contended treatments (compost/anaerobic/recycling). Combustion stays a
-        # uniform fraction of the leftover combustible mass (handled just below).
-        # See SWEET_python/dst_allocation.py (+ dst_allocation_prototype.py).
         from SWEET_python import dst_allocation
 
+        three = dst_allocation.NON_COMBUSTION
         waste_dict = waste_fractions.model_dump()
-        three_targets = {
-            "compost": div_fractions.compost,
-            "anaerobic": div_fractions.anaerobic,
-            "recycling": div_fractions.recycling,
+        targets = {div: getattr(div_fractions, div) for div in dst_allocation.TREATMENTS}
+        components_multiplied_through = {
+            div: {
+                waste: targets[div] * share
+                for waste, share in getattr(div_component_fractions, div).model_dump().items()
+            }
+            for div in three
         }
-        alloc_result = dst_allocation.solve_allocation(
-            waste_dict,
-            three_targets,
-            eligibility=self.div_components,
-            spare_combustibles=(div_fractions.combustion > 0),
+
+        # Composting, digestion and recycling take their own mixes as they are, when
+        # those fit: no type over-drawn, and each mix adding up to its share.
+        over_drawn = any(
+            waste_dict[waste]
+            - sum(components_multiplied_through[div].get(waste, 0) for div in three)
+            < -MASS_CHECK_TOLERANCE
+            for waste in waste_dict
         )
+        # Under-delivery: a requested treatment whose proportional component
+        # fractions don't actually sum to its target (e.g. an empty/insufficient
+        # eligible pool -> 0-ton "silent accept"). Such cases must NOT pass as they
+        # are; route them through the re-split, which reallocates or raises.
+        under_delivery = any(
+            np.abs(targets[div] - sum(components_multiplied_through[div].values()))
+            > MASS_CHECK_TOLERANCE
+            for div in three
+        )
+        adjusted_diversion_constituents = bool(over_drawn or under_delivery)
 
-        if not alloc_result["feasible"]:
-            # Build an actionable message naming a specific slider + its cap.
-            def _cap(t, others):
-                return dst_allocation.max_feasible_target(
-                    t, waste_dict, others, eligibility=self.div_components
-                )
+        if adjusted_diversion_constituents:
+            # --- The re-split (SWEET_python/dst_allocation.py) ---
+            # Keep each of the three's mix where the waste allows: an over-drawn
+            # type is shared among the diversions that take it, and each makes up
+            # the rest from its other types in its own proportions. Where nothing is
+            # over-drawn this gives the mixes as they are, so a slider moving into
+            # this branch doesn't jump, and raising a slider never diverts less of
+            # any type.
+            alloc_result = dst_allocation.proportional_allocation(
+                waste_dict,
+                targets,
+                mixes={
+                    div: getattr(div_component_fractions, div).model_dump()
+                    for div in three
+                },
+                eligibility=self.div_components,
+            )
 
-            # Stage 1: a slider that on its own exceeds its eligible-waste pool
-            # (clearest message -- a fixed, city-specific ceiling).
-            for t in ("compost", "anaerobic", "recycling"):
-                if three_targets[t] <= 0:
-                    continue
-                standalone = _cap(t, {k: 0.0 for k in three_targets if k != t})
-                if three_targets[t] > standalone + 1e-6:
-                    raise CustomError(
-                        "INVALID_PARAMETERS",
-                        f"{t.capitalize()} can be at most {standalone * 100:.1f}% "
-                        f"of this city's waste (only that much is eligible for "
-                        f"{t}), but {three_targets[t] * 100:.1f}% was requested.",
+            if not alloc_result["feasible"]:
+                # Build an actionable message naming a specific slider + its cap.
+                support = alloc_result["support"]
+
+                def _cap(t, others, treatments):
+                    return dst_allocation.max_feasible_target(
+                        t, waste_dict, others, eligibility=support, treatments=treatments
                     )
-            # Stage 2: each fits alone but the combination over-draws a shared
-            # waste type -- name a slider whose reduction restores feasibility.
-            for t in ("compost", "anaerobic", "recycling"):
-                if three_targets[t] <= 0:
-                    continue
-                cond = _cap(t, {k: v for k, v in three_targets.items() if k != t})
-                if three_targets[t] > cond + 1e-6:
-                    raise CustomError(
-                        "INVALID_PARAMETERS",
-                        f"{t.capitalize()} can be at most {cond * 100:.1f}% given "
-                        f"the other diversion selections for this city, but "
-                        f"{three_targets[t] * 100:.1f}% was requested. Reduce "
-                        f"{t} or the other diversion sliders.",
-                    )
-            raise CustomError(
-                "INVALID_PARAMETERS",
-                "The requested diversion combination cannot be met by this "
-                "city's waste composition. Reduce one or more diversion sliders.",
-            )
 
-        # Overwrite the three contended treatments with the flow allocation
-        # (fraction-of-total-waste units, exactly what
-        # components_multiplied_through holds).
-        allocation = alloc_result["allocation"]
-        for div in ("compost", "anaerobic", "recycling"):
-            components_multiplied_through[div] = {w: 0.0 for w in self.waste_types}
-            for w, val in allocation.get(div, {}).items():
-                components_multiplied_through[div][w] = val
-
-        # Combustion takes a uniform fraction of the leftover combustible mass.
-        combustion_all = {}
-        for waste in self.waste_types:
-            consumed = sum(
-                components_multiplied_through[div].get(waste, 0.0)
-                for div in ("compost", "anaerobic", "recycling")
-            )
-            combustion_all[waste] = getattr(waste_fractions, waste) - consumed
-
-        remainder = sum(
-            combustion_all[w] for w in self.div_components["combustion"]
-        )
-        if div_fractions.combustion > remainder + 1e-9:
-            raise CustomError(
-                "INVALID_PARAMETERS",
-                f"Incineration can be at most {remainder * 100:.1f}% of waste "
-                f"after the requested compost, anaerobic digestion, and "
-                f"recycling, but {div_fractions.combustion * 100:.1f}% was "
-                f"requested. Reduce incineration or the other diversion sliders.",
-            )
-        combustion_fraction_of_remainder = (
-            div_fractions.combustion / remainder if remainder > 1e-12 else 0.0
-        )
-
-        components_multiplied_through["combustion"] = {
-            w: 0.0 for w in self.waste_types
-        }
-        for waste in self.div_components["combustion"]:
-            components_multiplied_through["combustion"][waste] = (
-                combustion_fraction_of_remainder * combustion_all[waste]
-            )
-
-        # Defensive invariants -> actionable CustomError instead of bare assert
-        # (asserts are stripped under `python -O` and would surface as 500s).
-        for d in div_fractions.model_dump().keys():
-            if (
-                np.abs(
-                    getattr(div_fractions, d)
-                    - sum(components_multiplied_through[d].values())
-                )
-                > 1e-3
-            ):
+                # Stage 1: a slider that on its own exceeds its eligible-waste pool
+                # (clearest message -- a fixed, city-specific ceiling).
+                for t in three:
+                    if targets[t] <= 0:
+                        continue
+                    standalone = _cap(t, {}, (t,))
+                    if targets[t] > standalone + 1e-6:
+                        raise CustomError(
+                            "INVALID_PARAMETERS",
+                            f"{t.capitalize()} can be at most {standalone * 100:.1f}% "
+                            f"of this city's waste (only that much is eligible for "
+                            f"{t}), but {targets[t] * 100:.1f}% was requested.",
+                        )
+                # Stage 2: each fits alone but the combination over-draws a shared
+                # waste type -- name a slider whose reduction restores feasibility.
+                for t in three:
+                    if targets[t] <= 0:
+                        continue
+                    cond = _cap(t, {k: targets[k] for k in three if k != t}, three)
+                    if targets[t] > cond + 1e-6:
+                        raise CustomError(
+                            "INVALID_PARAMETERS",
+                            f"{t.capitalize()} can be at most {cond * 100:.1f}% given "
+                            f"the other diversion selections for this city, but "
+                            f"{targets[t] * 100:.1f}% was requested. Reduce "
+                            f"{t} or the other diversion sliders.",
+                        )
                 raise CustomError(
                     "INVALID_PARAMETERS",
-                    f"Could not satisfy the requested {d} fraction with this "
-                    f"city's waste composition. Adjust the diversion sliders.",
+                    "The requested diversion combination cannot be met by this "
+                    "city's waste composition. Reduce one or more diversion sliders.",
                 )
-            for w in components_multiplied_through[d]:
-                if abs(components_multiplied_through[d][w]) < 1e-9:
-                    components_multiplied_through[d][w] = 0
-                if components_multiplied_through[d][w] < 0:
+
+            # Overwrite the three with the re-split (fraction-of-total-waste units,
+            # exactly what components_multiplied_through holds).
+            for div in three:
+                components_multiplied_through[div] = {w: 0.0 for w in self.waste_types}
+                for w, val in alloc_result["allocation"].get(div, {}).items():
+                    components_multiplied_through[div][w] = val
+
+            # Defensive invariants -> actionable CustomError instead of bare assert
+            # (asserts are stripped under `python -O` and would surface as 500s).
+            for d in three:
+                if np.abs(targets[d] - sum(components_multiplied_through[d].values())) > 1e-3:
                     raise CustomError(
                         "INVALID_PARAMETERS",
-                        f"Could not satisfy the requested diversion mix for "
-                        f"'{w}'. Reduce composting, recycling, or anaerobic "
-                        f"digestion.",
+                        f"Could not satisfy the requested {d} fraction with this "
+                        f"city's waste composition. Adjust the diversion sliders.",
                     )
+                for w in components_multiplied_through[d]:
+                    if abs(components_multiplied_through[d][w]) < 1e-9:
+                        components_multiplied_through[d][w] = 0
+                    if components_multiplied_through[d][w] < 0:
+                        raise CustomError(
+                            "INVALID_PARAMETERS",
+                            f"Could not satisfy the requested diversion mix for "
+                            f"'{w}'. Reduce composting, recycling, or anaerobic "
+                            f"digestion.",
+                        )
 
-        adjusted_div_component_fractions = {
-            div: {
-                waste: (
-                    components_multiplied_through[div][waste]
-                    / getattr(div_fractions, div)
-                    if getattr(div_fractions, div) != 0
-                    else 0
-                )
-                for waste in components_multiplied_through[div]
-            }
-            for div in components_multiplied_through
+        # Incineration burns what the three leave: the same share of every burnable
+        # type left, so it gives up food in proportion as composting grows. load_csv_new
+        # works out a published city's mix the same way, so its baseline matches.
+        left = dst_allocation.left_after(waste_dict, components_multiplied_through)
+        if targets["combustion"] > sum(left.values()) + dst_allocation.ACCEPT_TOLERANCE:
+            raise CustomError(
+                "INVALID_PARAMETERS",
+                f"Incineration can be at most {sum(left.values()) * 100:.1f}% of waste "
+                f"after the requested compost, anaerobic digestion, and "
+                f"recycling, but {targets['combustion'] * 100:.1f}% was "
+                f"requested. Reduce incineration or the other diversion sliders.",
+            )
+        # decision: diversion-eligibility
+        # A share within what is left but above its burnable part sends metal and
+        # glass to the incinerator: data that counts them, or a site tool's
+        # incinerator taking everything it is sent. They don't burn, so it burns all
+        # the burnable waste left, and _check_masses_v2 records that as the share.
+        most = dst_allocation.max_incineration(waste_dict, components_multiplied_through)
+        if targets["combustion"] > most + dst_allocation.ACCEPT_TOLERANCE:
+            targets["combustion"] = most
+            div_fractions.combustion = most
+        burned = dst_allocation.incineration_mix(waste_dict, components_multiplied_through)
+
+        component_fractions = {}
+        for div in three:
+            if adjusted_diversion_constituents:
+                component_fractions[div] = {
+                    waste: (mass / targets[div] if targets[div] != 0 else 0)
+                    for waste, mass in components_multiplied_through[div].items()
+                }
+            else:
+                component_fractions[div] = getattr(div_component_fractions, div).model_dump()
+        component_fractions["combustion"] = {
+            waste: burned.get(waste, 0.0) for waste in self.waste_types
         }
-
-        adjusted_div_component_fractions = DivComponentFractions(
-            **adjusted_div_component_fractions
-        )
+        div_component_fractions = DivComponentFractions(**component_fractions)
 
         divs = self._divs_from_component_fractions(
-            div_fractions, adjusted_div_component_fractions, scenario=scenario
+            div_fractions, div_component_fractions, scenario=scenario
         )
-
-        div_component_fractions = adjusted_div_component_fractions
-        adjusted_diversion_constituents = True
         input_problems = False
 
         return (
@@ -7031,12 +7116,14 @@ class City:
                 waste_masses = pd.DataFrame(
                     parameters.waste_masses.model_dump(), index=self.years_range
                 )
-                new_masses_df = waste_masses.sub(combined_divs, fill_value=0)
             else:
-                new_masses_df = parameters.waste_masses.sub(combined_divs, fill_value=0)
+                waste_masses = parameters.waste_masses
+            new_masses_df = waste_masses.sub(combined_divs, fill_value=0)
 
-            # Assign the result to parameters.net_masses
-            parameters.net_masses = new_masses_df
+            # Assign the result to parameters.net_masses, rounding noise set to 0
+            parameters.net_masses = _zero_accepted_deficits(
+                new_masses_df, waste_masses.sum(axis=1)
+            )
 
             return
 
@@ -7075,14 +7162,18 @@ class City:
             }
 
         try:
-            parameters.net_masses = parameters.waste_generated_df - combined_diversions
+            net_masses = parameters.waste_generated_df - combined_diversions
+            total = parameters.waste_generated_df.sum(axis=1)
         except:
+            masses = parameters.waste_masses.model_dump()
             net = {
-                waste: parameters.waste_masses.model_dump()[waste]
-                - diverted.get(waste, 0)
+                waste: masses[waste] - diverted.get(waste, 0)
                 for waste in self.waste_types
             }
-            parameters.net_masses = pd.Series(net)
+            net_masses = pd.Series(net)
+            total = sum(masses[waste] for waste in self.waste_types)
+        # Rounding noise the mass check accepted is 0, not a deficit.
+        parameters.net_masses = _zero_accepted_deficits(net_masses, total)
 
         # return net
 
@@ -7097,10 +7188,10 @@ class City:
         Returns:
             float: Equivalent CO2e in tons.
         """
-        density_kg_per_m3 = 0.7168
+        density_kg_per_m3 = CH4_DENSITY_KG_PER_M3
         mass_kg = volume_m3 * density_kg_per_m3
         mass_ton = mass_kg / 1000
-        mass_co2e = mass_ton * 28
+        mass_co2e = mass_ton * GWP100_CH4
         return mass_co2e
 
     @staticmethod
@@ -7114,8 +7205,8 @@ class City:
         Returns:
             float: Equivalent volume of methane in cubic meters.
         """
-        density_kg_per_m3 = 0.7168
-        mass_ton = mass_co2e / 28
+        density_kg_per_m3 = CH4_DENSITY_KG_PER_M3
+        mass_ton = mass_co2e / GWP100_CH4
         mass_kg = mass_ton * 1000
         volume_m3 = mass_kg / density_kg_per_m3
         return volume_m3
@@ -7179,6 +7270,10 @@ class City:
         scenario_parameters.landfills[2].fraction_of_waste = (
             scenario_parameters.split_fractions.dumpsite
         )
+        # This lever sets the whole split: what is not landfill goes to the dumpsite,
+        # so a controlled dumpsite share would make it sum to more than 1.
+        scenario_parameters.split_fractions.controlled_dumpsite = 0.0
+        scenario_parameters.landfills[CONTROLLED_DUMPSITE_LANDFILL].fraction_of_waste = 0.0
         for lf in scenario_parameters.landfills:
             lf.scenario = 1
         scenario_parameters.non_zero_landfills = [
@@ -7388,6 +7483,7 @@ class City:
         scenario_parameters.div_fractions = new_div_fractions
         waste_fractions_sum = scenario_parameters.waste_fractions.sum(axis=1).iat[0]
         food_fraction = scenario_parameters.waste_fractions["food"].iat[0]
+        # decision: food-waste-prevention
         food_waste_prevented = (
             food_waste_prevention * food_fraction * scenario_parameters.waste_mass
         ).iat[0]
@@ -7436,43 +7532,43 @@ class City:
             skip_ox = False
             if add_gas:
                 scenario_parameters.landfills[0].gas_capture_efficiency = pd.Series(
-                    0.6, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
+                    gas_capture.GAS_CAPTURE_EFFICIENCY["landfill"], index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
                 )
                 scenario_parameters.landfills[0].oxidation_factor = pd.Series(
-                    0.22, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
+                    oxidation.OX_WITH_CAPTURE["landfill"], index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
                 )
                 scenario_parameters.landfills[0].mcf = pd.Series(
-                    1, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
+                    mcf_defaults.MCF_MANAGED_ANAEROBIC, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
                 )
 
                 scenario_parameters.landfills[1].gas_capture_efficiency = pd.Series(
-                    0.6, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
+                    gas_capture.GAS_CAPTURE_EFFICIENCY["landfill"], index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
                 )
                 scenario_parameters.landfills[1].gas_capture_efficiency.loc[
                     :implement_year
                 ] = 0.0
                 scenario_parameters.landfills[1].oxidation_factor = pd.Series(
-                    0.22, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
+                    oxidation.OX_WITH_CAPTURE["landfill"], index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
                 )
                 scenario_parameters.landfills[1].oxidation_factor.loc[
                     :implement_year
-                ] = 0.1
+                ] = oxidation.OX_NO_CAPTURE["landfill"]
                 scenario_parameters.landfills[1].mcf = pd.Series(
-                    1, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
+                    mcf_defaults.MCF_MANAGED_ANAEROBIC, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
                 )
                 # Here we convert the dumpsite to a controlled dumpsite w gas capture
                 scenario_parameters.landfills[2].gas_capture_efficiency = pd.Series(
-                    0.3, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
+                    gas_capture.CONVERTED_DUMP_CAPTURE_EFFICIENCY, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
                 )
                 scenario_parameters.landfills[2].gas_capture_efficiency.loc[
                     :implement_year
                 ] = 0.0
                 scenario_parameters.landfills[2].oxidation_factor = pd.Series(
-                    0.1, index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
+                    oxidation.OX_WITH_CAPTURE["controlled_dumpsite"], index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
                 )
                 scenario_parameters.landfills[2].oxidation_factor.loc[
                     :implement_year
-                ] = 0.0
+                ] = oxidation.OX_NO_CAPTURE["dumpsite"]
                 # Converting the dumpsite to a controlled dumpsite leaves MCF
                 # unchanged: both dump types take the uncategorised 0.6 (see
                 # SWEET_python.mcf). The conversion's benefit here comes from the
@@ -7481,9 +7577,26 @@ class City:
                     mcf_defaults.MCF_UNCATEGORISED,
                     index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1),
                 )
+                # The controlled dumpsite gets gas capture and stays a controlled
+                # dumpsite: a controlled dump's capture with a system (45%) and its
+                # oxidation with one, from the year after implementation. Its MCF
+                # is unchanged.
+                controlled_dumpsite = scenario_parameters.landfills[CONTROLLED_DUMPSITE_LANDFILL]
+                controlled_dumpsite.gas_capture_efficiency = pd.Series(
+                    gas_capture.GAS_CAPTURE_EFFICIENCY["controlled_dumpsite"],
+                    index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1),
+                )
+                controlled_dumpsite.gas_capture_efficiency.loc[:implement_year] = 0.0
+                controlled_dumpsite.oxidation_factor = pd.Series(
+                    oxidation.OX_WITH_CAPTURE["controlled_dumpsite"],
+                    index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1),
+                )
+                controlled_dumpsite.oxidation_factor.loc[:implement_year] = (
+                    oxidation.OX_NO_CAPTURE["controlled_dumpsite"]
+                )
                 # Keep these oxidation factors: Landfill.estimate_emissions would
-                # reset them from gas_capture, which is still False for the two
-                # converted sites, to 0.1 and 0.
+                # reset them from gas_capture, which is still False for the three
+                # converted sites, to 0.1, 0 and 0.05.
                 skip_ox = True
 
             if move_gas:
@@ -7500,11 +7613,14 @@ class City:
                     split.landfill_wo_capture
                 )
                 scenario_parameters.landfills[2].fraction_of_waste = split.dumpsite
+                scenario_parameters.landfills[
+                    CONTROLLED_DUMPSITE_LANDFILL
+                ].fraction_of_waste = split.controlled_dumpsite
 
             if new_gas_pct > 0:
-                scenario_parameters.landfills.append(
-                    copy.deepcopy(scenario_parameters.landfills[0])
-                )
+                # Appended after the controlled dumpsite, so it is not landfills[3].
+                new_w_capture = copy.deepcopy(scenario_parameters.landfills[0])
+                scenario_parameters.landfills.append(new_w_capture)
                 scenario_parameters.split_fractions.new_w_capture = new_gas_pct
                 scenario_parameters.split_fractions.landfill_w_capture *= (
                     1 - new_gas_pct
@@ -7513,6 +7629,7 @@ class City:
                     1 - new_gas_pct
                 )
                 scenario_parameters.split_fractions.dumpsite *= 1 - new_gas_pct
+                scenario_parameters.split_fractions.controlled_dumpsite *= 1 - new_gas_pct
                 total = sum(scenario_parameters.split_fractions.model_dump().values())
                 if abs(total - 1.0) > 1e-3:
                     raise CustomError(
@@ -7528,7 +7645,10 @@ class City:
                 scenario_parameters.landfills[2].fraction_of_waste = (
                     scenario_parameters.split_fractions.dumpsite
                 )
-                scenario_parameters.landfills[3].fraction_of_waste = (
+                scenario_parameters.landfills[
+                    CONTROLLED_DUMPSITE_LANDFILL
+                ].fraction_of_waste = scenario_parameters.split_fractions.controlled_dumpsite
+                new_w_capture.fraction_of_waste = (
                     scenario_parameters.split_fractions.new_w_capture
                 )
 
@@ -7540,9 +7660,13 @@ class City:
             if add_gas:
                 for lf in scenario_parameters.landfills:
                     if lf.site_type == "Sanitary Landfill":
-                        lf.gas_capture_efficiency.loc[implement_year:] = 0.6
-                        lf.oxidation_factor.loc[implement_year:] = 0.22
-                        lf.mcf.loc[implement_year:] = 1
+                        lf.gas_capture_efficiency.loc[implement_year:] = (
+                            gas_capture.GAS_CAPTURE_EFFICIENCY["landfill"]
+                        )
+                        lf.oxidation_factor.loc[implement_year:] = (
+                            oxidation.OX_WITH_CAPTURE["landfill"]
+                        )
+                        lf.mcf.loc[implement_year:] = mcf_defaults.MCF_MANAGED_ANAEROBIC
 
             if move_gas:
                 # 1) grab the 2024 fractions and gas-flags as numpy arrays
@@ -7605,7 +7729,10 @@ class City:
                     open_date=implement_year,
                     close_date=MODEL_END_YEAR,
                     site_type="Sanitary Landfill",
-                    mcf=pd.Series(1, index=range(implement_year, MODEL_END_YEAR + 1)),
+                    mcf=pd.Series(
+                        mcf_defaults.MCF_MANAGED_ANAEROBIC,
+                        index=range(implement_year, MODEL_END_YEAR + 1),
+                    ),
                     city_params_dict=scenario_parameters.landfills[i].city_params_dict,
                     city_instance_attrs=scenario_parameters.landfills[
                         i
@@ -7616,7 +7743,8 @@ class City:
                     scenario=0,
                     new_baseline=False,
                     gas_capture_efficiency=pd.Series(
-                        0.6, index=range(implement_year, MODEL_END_YEAR + 1)
+                        gas_capture.GAS_CAPTURE_EFFICIENCY["landfill"],
+                        index=range(implement_year, MODEL_END_YEAR + 1),
                     ),
                     # flaring=pd.Series(flaring, index=year_range),
                     # leachate_circulate=leachate_circulate[i],
@@ -7624,7 +7752,10 @@ class City:
                     advanced=True,
                     latlon=lf.latlon,
                     ks=scenario_parameters.ks,
-                    oxidation_factor=pd.Series(0.22, index=range(implement_year, MODEL_END_YEAR + 1)),
+                    oxidation_factor=pd.Series(
+                        oxidation.OX_WITH_CAPTURE["landfill"],
+                        index=range(implement_year, MODEL_END_YEAR + 1),
+                    ),
                     rmi_id=999999999,
                 )
                 scenario_parameters.landfills.append(new_landfill)
@@ -7651,10 +7782,8 @@ class City:
                             / sum_relevant_fractions
                         )
                     else:
-                        div_component_fractions.loc[:, waste] = (
-                            scenario_parameters.waste_fractions.at[2000, waste]
-                            / sum_relevant_fractions
-                        )
+                        # A type the diversion can't take gets none of it.
+                        div_component_fractions.loc[:, waste] = 0.0
 
                 # Set the div_component_fractions in the scenario_parameters
                 setattr(
@@ -7814,7 +7943,9 @@ class City:
                     landfill.fraction_of_waste,
                     self.components,
                 ).df
-                if i == 3:
+                # A landfill the baseline does not have (the new one with gas
+                # capture) opens at implementation, so takes no waste before it.
+                if i >= len(self.baseline_parameters.landfills):
                     landfill.waste_mass_df.loc[: (implement_year - 1), :] *= 0.0
                 else:
                     landfill.waste_mass_df.loc[: (implement_year - 1), :] = (
@@ -8014,12 +8145,13 @@ class City:
         # MCF by landfill type index; see SWEET_python.mcf. A depth of None
         # means the DST caller had no answer, and keeps the uncategorised value.
         gas_capture_efficiencies = {}
-        gas_capture_efficiencies["ameliorated"] = [0.5, 0.3, 0]
-        gas_capture_efficiencies["not_ameliorated"] = [0.6, 0.45, 0]
-        self.ox_options = {
-            "ox_nocap": {"landfill": 0.1, "controlled_dumpsite": 0.05, "dumpsite": 0.0},
-            "ox_cap": {"landfill": 0.22, "controlled_dumpsite": 0.1, "dumpsite": 0.0},
-        }
+        gas_capture_efficiencies["ameliorated"] = list(
+            gas_capture.REMEDIATED_CAPTURE_EFFICIENCY_BY_TYPE
+        )
+        gas_capture_efficiencies["not_ameliorated"] = list(
+            gas_capture.GAS_CAPTURE_EFFICIENCY_BY_TYPE
+        )
+        self.ox_options = oxidation.ox_options()
         landfill_types = ["landfill", "controlled_dumpsite", "dumpsite"]
         scenario_parameters.landfills = []
         for i, lf_type in enumerate(new_landfill_types["scenario"]):
@@ -8072,7 +8204,7 @@ class City:
                 ):
                     ameliorated = True
                     if lf_type == 0:
-                        ox_value["scenario"] = 0.18
+                        ox_value["scenario"] = oxidation.OX_REMEDIATED_TO_LANDFILL
                     else:
                         ox_value["scenario"] = self.ox_options["ox_cap"][
                             landfill_types[lf_type]
@@ -8151,9 +8283,9 @@ class City:
             flaring = {}
             for s in ["baseline", "scenario"]:
                 if new_landfill_flaring[s][i] is None:
-                    flaring[s] = 1
+                    flaring[s] = DEFAULT_FLARE_EFFICIENCY
                 elif new_landfill_flaring[s][i] == 0:
-                    flaring[s] = 1
+                    flaring[s] = DEFAULT_FLARE_EFFICIENCY
                 elif new_landfill_flaring[s][i] > 0:
                     flaring[s] = new_landfill_flaring[s][i]
             flaring_series = pd.Series(index=years)
@@ -8413,7 +8545,7 @@ class City:
 
         scenario_parameters = copy.deepcopy(self.baseline_parameters)
         baseline_parameters = copy.deepcopy(self.baseline_parameters)
-        model_year_min = 1950
+        model_year_min = MODEL_YEAR_MIN
         model_year_max = MODEL_END_YEAR
 
         def _variant_value(value, label):
@@ -8441,10 +8573,17 @@ class City:
                 "INVALID_PARAMETERS",
                 f"Landfill open year must be {model_year_min} or later.",
             )
-        if min(close_years) < model_year_min or max(open_years + close_years) > model_year_max:
+        # A close year of NEVER_CLOSES (2051) means the site is still open in 2050, and
+        # takes that year's waste.
+        if (
+            min(close_years) < model_year_min
+            or max(open_years) > model_year_max
+            or max(close_years) > NEVER_CLOSES
+        ):
             raise CustomError(
                 "INVALID_PARAMETERS",
-                f"Landfill years must be between {model_year_min} and {model_year_max}.",
+                f"Landfill years must be between {model_year_min} and {model_year_max}, "
+                f"or {NEVER_CLOSES} for a site that never closes.",
             )
         for open_year, close_year in zip(open_years, close_years):
             if close_year < open_year:
@@ -8572,7 +8711,7 @@ class City:
                 date_pairs = baseline_open_close_dates
             open_year, close_year = date_pairs[0]
             windowed = waste_masses_df.copy()
-            windowed.loc[int(close_year) :] = 0
+            windowed.loc[int(close_year) + 1 :] = 0  # decision: intake-through-close-year
             windowed.loc[: int(open_year) - 1] = 0
             return windowed
 
@@ -8728,13 +8867,7 @@ class City:
         city_params_dict = self.update_cityparams_dict(scenario_parameters)
         # MCF by landfill type index; see SWEET_python.mcf. A depth of None
         # means the DST caller had no answer, and keeps the uncategorised value.
-        gas_capture_efficiencies = {}
-        gas_capture_efficiencies["ameliorated"] = [0.5, 0.3, 0]
-        gas_capture_efficiencies["not_ameliorated"] = [0.6, 0.45, 0]
-        self.ox_options = {
-            "ox_nocap": {"landfill": 0.1, "controlled_dumpsite": 0.05, "dumpsite": 0.0},
-            "ox_cap": {"landfill": 0.22, "controlled_dumpsite": 0.1, "dumpsite": 0.0},
-        }
+        self.ox_options = oxidation.ox_options()
         landfill_types = ["landfill", "controlled_dumpsite", "dumpsite"]
         scenario_parameters.landfills = []
 
@@ -8753,66 +8886,31 @@ class City:
         mcf["baseline"] = mcf_defaults.mcf_for_site(old_lf_type, depths["baseline"][0])
         mcf["scenario"] = mcf_defaults.mcf_for_site(new_lf_type, depths["scenario"][0])
 
-        # Handle baseline first
-        if new_gas_efficiency["baseline"][0] == 0.0:
-            ox_value["baseline"] = self.ox_options["ox_nocap"][
-                landfill_types[old_lf_type]
-            ]
-            gas_eff["baseline"] = 0
-        # If there is gas capture, use the number or figure it out
-        elif new_gas_efficiency["baseline"][0] > 0.0:
-            ox_value["baseline"] = self.ox_options["ox_cap"][
-                landfill_types[old_lf_type]
-            ]
-            gas_eff["baseline"] = (
-                new_gas_efficiency["baseline"][0]
-                if new_gas_efficiency["baseline"][0] is not None
-                else gas_capture_efficiencies["not_ameliorated"][old_lf_type]
-            )
-        else:
-            print("invalid gas efficiency value")
+        # Gas capture: the user's efficiency, or, left blank, the default for the
+        # site's type. A site upgraded in the scenario (a lower type number) is
+        # remediated, and takes the remediated value instead: 30% for a dumpsite
+        # made a controlled dumpsite, 50% for a site made a sanitary landfill.
+        # decision: gas-capture-efficiency
+        def _efficiency(label, baseline_type, site_type):
+            stated = new_gas_efficiency[label][0]
+            if stated is None:
+                return gas_capture.default_capture_efficiency(baseline_type, site_type)
+            return stated
 
-        # For scenario, handle no gas capture first
-        if new_gas_efficiency["scenario"][0] == 0:
-            ox_value["scenario"] = self.ox_options["ox_nocap"][
-                landfill_types[new_lf_type]
-            ]
-            gas_eff["scenario"] = 0
-        # If there is gas capture, use the number or figure it out
-        elif new_gas_efficiency["scenario"][0] > 0.0:
-            if (
-                new_landfill_types["scenario"][0]
-                < new_landfill_types["baseline"][0]
-            ):
-                ameliorated = True
-                if new_lf_type == 0:
-                    ox_value["scenario"] = 0.18
-                else:
-                    ox_value["scenario"] = self.ox_options["ox_cap"][
-                        landfill_types[new_lf_type]
-                    ]
-                gas_eff["scenario"] = (
-                    new_gas_efficiency["baseline"][0]
-                    if new_gas_efficiency["baseline"][0] is not None
-                    else gas_capture_efficiencies["ameliorated"][new_lf_type]
-                )
-            else:
-                ameliorated = False
-                ox_value["scenario"] = self.ox_options["ox_cap"][
-                    landfill_types[new_lf_type]
-                ]
-                gas_eff["scenario"] = (
-                    new_gas_efficiency["baseline"][0]
-                    if new_gas_efficiency["baseline"][0] is not None
-                    else gas_capture_efficiencies["not_ameliorated"][new_lf_type]
-                )
-        else:
-            print("invalid gas efficiency value")
+        gas_eff["baseline"] = _efficiency("baseline", old_lf_type, old_lf_type)
+        gas_eff["scenario"] = _efficiency("scenario", old_lf_type, new_lf_type)
 
-        if new_gas_efficiency["baseline"][0] is not None:
-            gas_eff["baseline"] = new_gas_efficiency["baseline"][0]
-        if new_gas_efficiency["scenario"][0] is not None:
-            gas_eff["scenario"] = new_gas_efficiency["scenario"][0]
+        # Oxidation follows capture: the with-capture value for a site capturing
+        # anything, and for a dump upgraded to a landfill with capture, 0.18.
+        ox_value["baseline"] = self.ox_options[
+            "ox_cap" if gas_eff["baseline"] != 0 else "ox_nocap"
+        ][landfill_types[old_lf_type]]
+        if gas_eff["scenario"] == 0:
+            ox_value["scenario"] = self.ox_options["ox_nocap"][landfill_types[new_lf_type]]
+        elif new_lf_type < old_lf_type and new_lf_type == 0:
+            ox_value["scenario"] = oxidation.OX_REMEDIATED_TO_LANDFILL
+        else:
+            ox_value["scenario"] = self.ox_options["ox_cap"][landfill_types[new_lf_type]]
 
         # Create pandas Series for each: mcf, ox_value, and gas_eff
         mcf_series_baseline = pd.Series(mcf["baseline"], index=years)
@@ -8863,8 +8961,6 @@ class City:
         # `except`, so the user-supplied efficiency was silently ignored and flaring was
         # always forced to the default. Read `new_landfill_flaring`, falling back to the
         # canonical default only when no value is supplied.
-        from SWEET_python.dst_common import DEFAULT_FLARE_EFFICIENCY
-
         flaring = {}
         for scenario_key in ("baseline", "scenario"):
             value = (
@@ -8911,7 +9007,7 @@ class City:
             city_instance_attrs=scenario_parameters.city_instance_attrs,
             landfill_index=0,
             # fraction_of_waste=new_landfill_fracs[i],
-            gas_capture=False if new_gas_efficiency["baseline"][0] == 0.0 else True,
+            gas_capture=gas_eff["baseline"] != 0,
             scenario=scenario,
             new_baseline=False,
             gas_capture_efficiency=gas_eff_series_baseline,
@@ -8936,7 +9032,7 @@ class City:
             city_params_dict=city_params_dict,
             city_instance_attrs=scenario_parameters.city_instance_attrs,
             landfill_index=0,
-            gas_capture=False if new_gas_efficiency["scenario"][0] == 0.0 else True,
+            gas_capture=gas_eff["scenario"] != 0,
             scenario=scenario,
             new_baseline=False,
             gas_capture_efficiency=gas_eff_series_scenario,
@@ -8967,7 +9063,7 @@ class City:
         for landfill in scenario_parameters.landfills:
             landfill.estimate_emissions(skip_ox=True)
 
-        components = ["food", "green", "wood", "paper_cardboard", "textiles"]
+        components = list(DEGRADABLE_TYPES)
         baseline_parameters.organic_emissions = pd.DataFrame(0, index=years, columns=components)
         scenario_parameters.organic_emissions = pd.DataFrame(0, index=years, columns=components)
         self.baseline_parameters = baseline_parameters
@@ -9131,12 +9227,13 @@ class City:
         # mcf_options['not_ameliorated']['gas_capture'] = [0.22, 0.1, 0]
         # mcf_options['not_ameliorated']['no_gas_capture'] = [0.1, 0.05, 0]
         gas_capture_efficiencies = {}
-        gas_capture_efficiencies["ameliorated"] = [0.5, 0.3, 0]
-        gas_capture_efficiencies["not_ameliorated"] = [0.6, 0.45, 0]
-        self.ox_options = {
-            "ox_nocap": {"landfill": 0.1, "controlled_dumpsite": 0.05, "dumpsite": 0.0},
-            "ox_cap": {"landfill": 0.22, "controlled_dumpsite": 0.1, "dumpsite": 0.0},
-        }
+        gas_capture_efficiencies["ameliorated"] = list(
+            gas_capture.REMEDIATED_CAPTURE_EFFICIENCY_BY_TYPE
+        )
+        gas_capture_efficiencies["not_ameliorated"] = list(
+            gas_capture.GAS_CAPTURE_EFFICIENCY_BY_TYPE
+        )
+        self.ox_options = oxidation.ox_options()
         landfill_types = ["landfill", "controlled_dumpsite", "dumpsite"]
         scenario_parameters.landfills = []
         for i, lf_type in enumerate(new_landfill_types):
@@ -9313,6 +9410,7 @@ class City:
         sites_list: pd.DataFrame,
         latlon: Optional[str] = None,
         site_id: Optional[int] = None,
+        income_by_iso3: Optional[Dict[str, str]] = None,
     ) -> None:
         """
         API endpoing function to prepopulate the SDST,
@@ -9328,6 +9426,11 @@ class City:
             sites_list (pd.DataFrame): DataFrame containing site information.
             latlon (Optional[str]): Latitude and longitude as a string. Defaults to None.
             site_id (Optional[int]): Site ID. Defaults to None.
+            income_by_iso3 (Optional[Dict[str, str]]): World Bank income group by
+                country, from the caller (WasteMAP reads it from the World Bank list
+                the ingestion pipeline loads). Looked up once the point's country is
+                known. SWEET holds no income table; a country missing from it gets
+                only the region and named-country rules.
         Returns:
             dict: Dictionary containing data for prepopulation.
         """
@@ -9348,9 +9451,10 @@ class City:
             site_type = sites_list.loc[
                 sites_list["RMI ID"] == site_id, "Site Type"
             ].values[0]
-            region = defaults_2019.region_lookup_iso3.get(iso3)
+            region = defaults_2019.REGION_LOOKUP_ISO3.get(iso3)
             if region is None:
                 raise ValueError(f"Region for ISO3 code '{iso3}' not found.")
+            income_id = (income_by_iso3 or {}).get(iso3)
         else:
             location = geolocator.reverse((latlon[0], latlon[1]), language="en")
             # geopy gives None where Nominatim can't place the point (open sea), and
@@ -9363,16 +9467,17 @@ class City:
                 if country is None:
                     raise ValueError(f"No country at {latlon[0]}, {latlon[1]}.")
                 raise ValueError(f"Country '{country}' not found.")
-            region = defaults_2019.region_lookup_iso3.get(iso3)
+            region = defaults_2019.REGION_LOOKUP_ISO3.get(iso3)
             if region is None:
                 raise ValueError(f"Region for ISO3 code '{iso3}' not found.")
-            if site_type_defaults.landfill_is_default(iso3):
+            income_id = (income_by_iso3 or {}).get(iso3)
+            if site_type_defaults.landfill_is_default(iso3, income_id):
                 site_type = "Landfill"
             else:
                 site_type = "Dumpsite"
         # A site in the sites list with no recorded type takes the same rule.
         if pd.isna(site_type) or site_type == "":
-            site_type = site_type_defaults.default_site_type(iso3)
+            site_type = site_type_defaults.default_site_type(iso3, income_id)
 
         if site_type in ["Landfill", "Sanitary Landfill"]:
             site_type = 0
@@ -9452,9 +9557,10 @@ class City:
         try:
             weather_data = [dict(row) for row in rows][0]
         except IndexError:
+            # decision: missing-climate
             weather_data = {
-                "avg_total_precip": 1000,
-                "avg_temperature": 20,
+                "avg_total_precip": UNKNOWN_CLIMATE_PRECIPITATION_MM,
+                "avg_temperature": UNKNOWN_CLIMATE_TEMPERATURE_C,
             }
             # raise HTTPException(
             #     status_code=500,
@@ -9486,11 +9592,12 @@ class City:
         if population_series is not None:
             growth_rate = average_growth_rates(population_series, datetime.now().year - 1)[1] - 1
         else:
-            growth_rate = defaults_2019.growth_rate_country[iso3] / 100
+            growth_rate = defaults_2019.GROWTH_RATE_COUNTRY[iso3] / 100
 
         if (not isinstance(latlon, list)) and (not isinstance(latlon, tuple)):
             latlon = latlon.tolist()
 
+        # decision: site-tool-prefill-defaults
         if site_id is not None:
             waste_mass = sites_list.loc[
                     sites_list["RMI ID"] == site_id, "Waste Accepted (tons/year)"
@@ -9508,7 +9615,7 @@ class City:
             waste_mass = 10_000  # Default value if not provided
             waste_mass_year = 2025
             site_open_year = MODEL_START_YEAR
-            site_close_year = MODEL_END_YEAR
+            site_close_year = NEVER_CLOSES
         
         return {
             "iso3": iso3,
@@ -9523,7 +9630,7 @@ class City:
             "waste_mass": float(waste_mass),
             "waste_mass_year": int(waste_mass_year),
             'site_open_year': int(site_open_year) if pd.notna(site_open_year) else int(2010),
-            'site_close_year': int(site_close_year) if pd.notna(site_close_year) else MODEL_END_YEAR
+            'site_close_year': int(site_close_year) if pd.notna(site_close_year) else NEVER_CLOSES
         }
 
 def create_geolocator(

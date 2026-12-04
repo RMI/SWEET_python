@@ -5,6 +5,10 @@ import pycountry
 import os
 from pathlib import Path
 
+import SWEET_python.gas_capture as gas_capture
+import SWEET_python.oxidation as oxidation
+from SWEET_python.constants import GWP100_CH4, SHORT_TONS_PER_TONNE, WASTE_TYPES
+
 # The path to the current module's directory
 current_dir = Path(__file__).parent
 
@@ -27,10 +31,10 @@ def _find_iso3_csv() -> Path:
     return pkg_path
 
 
-country_to_iso3 = pd.read_csv(_find_iso3_csv())
-country_to_iso3 = country_to_iso3.set_index("name")["iso3"].to_dict()
+COUNTRY_TO_ISO3 = pd.read_csv(_find_iso3_csv())
+COUNTRY_TO_ISO3 = COUNTRY_TO_ISO3.set_index("name")["iso3"].to_dict()
 # %%
-waste_fraction_defaults = {
+WASTE_FRACTION_DEFAULTS = {
     "Australia and New Zealand": [
         0.259,
         0.122,
@@ -268,8 +272,8 @@ waste_fraction_defaults = {
         1.002,
     ],
 }
-waste_fraction_defaults = pd.DataFrame(waste_fraction_defaults).T
-waste_fraction_defaults.columns = [
+WASTE_FRACTION_DEFAULTS = pd.DataFrame(WASTE_FRACTION_DEFAULTS).T
+WASTE_FRACTION_DEFAULTS.columns = [
     "food",
     "green",
     "wood",
@@ -282,10 +286,10 @@ waste_fraction_defaults.columns = [
     "other",
     "total",
 ]
-waste_fraction_defaults = waste_fraction_defaults.drop("total", axis=1)
-# waste_fraction_defaults.head()
-# waste_fraction_defaults = waste_fraction_defaults.T.to_dict()
-waste_fractions_country = {
+WASTE_FRACTION_DEFAULTS = WASTE_FRACTION_DEFAULTS.drop("total", axis=1)
+# WASTE_FRACTION_DEFAULTS.head()
+# WASTE_FRACTION_DEFAULTS = WASTE_FRACTION_DEFAULTS.T.to_dict()
+WASTE_FRACTIONS_COUNTRY = {
     "Kazakhstan": [21.5, 2.8, 26.5, 0.0, 7.0, 0.0, 0.0, 16.8, 1.5, 11.8, 11.9],
     "Uzbekistan": [38.4, 0.0, 22.8, 4.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 34.0],
     "China": [59.1, 0.0, 8.5, 1.6, 4.1, 0.0, 0.0, 13.0, 1.1, 4.1, 8.5],
@@ -366,16 +370,31 @@ waste_fractions_country = {
     "New Zealand": [16.8, 7.9, 10.9, 11.9, 5.9, 3.0, 0.0, 0.0, 0.0, 0.0, 43.6],
 }
 # #%%
-# for country, fractions in waste_fractions_country.items():
+# for country, fractions in WASTE_FRACTIONS_COUNTRY.items():
 #     assert len(fractions) == 11
 #     assert country in lut['country'].values, country
 # #%%
-waste_fractions_country = {
-    country_to_iso3[country]: value
-    for country, value in waste_fractions_country.items()
+# Countries the IPCC table lacks, from national sources, in the same order and on the
+# same scale. waste_composition_for() reads them as it reads the IPCC rows; the table
+# above stays as IPCC printed it.
+WASTE_FRACTIONS_COUNTRY_ADDED = {
+    # CAREC Institute, for "Empowering Methane Action in the Solid Waste Sector of
+    # Kyrgyzstan and Tajikistan" (2026): Kyrgyzstan's national waste composition, sent on
+    # WasteMAP's data collection form ("National Waste Composition - Kyrgyzstan.xlsx",
+    # received 2026-12-02). The form doesn't say whether it is waste generated, collected
+    # or landfilled, so the row is in neither basis table below. No rubber or leather is
+    # given; the shares sum to 100.
+    "Kyrgyzstan": [20.0, 6.0, 1.0, 6.0, 0.5, 0.0, 0.0, 21.0, 0.5, 10.0, 35.0],
 }
-waste_fractions_country = pd.DataFrame(waste_fractions_country).T
-waste_fractions_country.columns = [
+WASTE_FRACTIONS_COUNTRY_ADDED_SOURCES = {
+    "KGZ": "CAREC Institute 2026, Kyrgyzstan national waste composition (WasteMAP data collection form)",
+}
+WASTE_FRACTIONS_COUNTRY = {
+    COUNTRY_TO_ISO3[country]: value
+    for country, value in {**WASTE_FRACTIONS_COUNTRY, **WASTE_FRACTIONS_COUNTRY_ADDED}.items()
+}
+WASTE_FRACTIONS_COUNTRY = pd.DataFrame(WASTE_FRACTIONS_COUNTRY).T
+WASTE_FRACTIONS_COUNTRY.columns = [
     "food",
     "green",
     "paper_cardboard",
@@ -383,13 +402,14 @@ waste_fractions_country.columns = [
     "textiles",
     "nappies",
     "rubber",
-    "plastic",  # singular to match waste_fraction_defaults and the model components
+    "plastic",  # singular to match WASTE_FRACTION_DEFAULTS and the model components
     "metal",
     "glass",
     "other",
 ]
-waste_fractions_country["other"] += waste_fractions_country["nappies"]
-waste_fractions_country = waste_fractions_country.drop("nappies", axis=1)
+# decision: inert-waste-types
+WASTE_FRACTIONS_COUNTRY["other"] += WASTE_FRACTIONS_COUNTRY["nappies"]
+WASTE_FRACTIONS_COUNTRY = WASTE_FRACTIONS_COUNTRY.drop("nappies", axis=1)
 
 
 def waste_composition_for(iso3, region):
@@ -407,19 +427,315 @@ def waste_composition_for(iso3, region):
     model without their own normalization step).
     """
     row = None
-    if iso3 in waste_fractions_country.index:
-        candidate = waste_fractions_country.loc[iso3, :]
+    if iso3 in WASTE_FRACTIONS_COUNTRY.index:
+        candidate = WASTE_FRACTIONS_COUNTRY.loc[iso3, :]
         plastic = candidate.get("plastic")
         if pd.notna(plastic) and plastic > 0:
             row = candidate
     # decision: waste-composition
     if row is None:
-        row = waste_fraction_defaults.loc[region, :]
+        row = WASTE_FRACTION_DEFAULTS.loc[region, :]
     total = row.sum()
     return row / total if total else row
 
 
-region_lookup = {
+# --------------------------------------------------------------------------- #
+# Generated and disposed country mixes, kept apart
+# --------------------------------------------------------------------------- #
+# A country's waste mix describes one of two different wastes:
+#   generated: all the municipal waste the country produces, before any of it is
+#     recycled, composted or burned;
+#   disposed: the waste that reaches a landfill or dump.
+# The city model starts from generated tonnes and takes diversion out itself, so a
+# generated mix suits it. A Climate TRACE site, the site tool and a national landfill
+# total start from the tonnes disposed, so a disposed mix suits them.
+#
+# WASTE_FRACTIONS_COUNTRY above is IPCC 2019 Table 2A.2 as first printed (November
+# 2019). IPCC reissued the chapter at the same address in July 2023 with a corrected
+# Italy row, which also moves the Southern Europe average; WASTE_FRACTIONS_COUNTRY and
+# WASTE_FRACTION_DEFAULTS keep the 2019 printing. The country rows are of both kinds,
+# whatever their label: many European rows are inventory mixes of the waste sent to
+# landfill, most others are surveys of the waste generated or collected, often in one
+# city, and for some the source is unknown. waste_composition_for() still reads the
+# table for every path.
+#
+# The two tables below keep the kinds apart and name a source for every row. No path
+# reads them yet; waste_composition_by_basis() returns one of their rows. Both are in
+# percent, in WASTE_TYPES order, with nappies inside "other" as in the table above.
+# docs/WASTE_COMPOSITION_DEFAULTS.md lists every row's source and why rows were left out.
+
+# European Reference Model on Municipal Waste, 2018 update (ETC/WMGE for the European
+# Environment Agency), Annex 2, Appendix 1, p.125: the composition of total municipal
+# waste fed into the model for 2015, in percent, as printed. Each country supplied its
+# own figures; some sent a residual-waste mix that the authors combined with separate
+# collection, and the Annex's country notes say which.
+# https://www.eionet.europa.eu/etcs/etc-wmge/products/etc-wmge-reports/scenarios-for-municipal-waste-recycling-based-on-the-european-reference-model-on-municipal-wast/support_to_early-warning_-annex_2_final.pdf/@@download/file/support_to_early-warning_-annex_2_final.pdf
+ERM_2015_SOURCE = "European Reference Model on Municipal Waste, 2018 update, Annex 2, Appendix 1 (2015)"
+ERM_2015_COLUMNS = (
+    "food", "garden", "other_biowaste", "wood", "paper_cardboard", "textiles", "glass",
+    "metals", "plastics", "weee", "rubble_soil", "batteries", "hazardous", "fines",
+    "inerts", "other",
+)
+ERM_2015_COMPOSITION = {
+    "AUT": [18.2, 18.6, 0.0, 5.1, 17.3, 3.2, 5.9, 3.8, 9.6, 1.6, 0.0, 0.1, 0.6, 2.7, 1.8, 11.5],  # Austria
+    "BEL": [9.3, 15.6, 5.4, 6.4, 18.1, 3.4, 8.0, 2.9, 7.4, 2.0, 0.0, 0.2, 0.7, 0.4, 2.8, 17.6],  # Belgium
+    "BGR": [23.0, 17.5, 0.0, 2.2, 18.6, 2.0, 6.0, 2.8, 10.7, 3.1, 0.1, 0.0, 0.8, 0.0, 9.8, 3.3],  # Bulgaria
+    "HRV": [20.9, 7.0, 0.5, 1.1, 28.0, 2.5, 5.9, 2.3, 17.5, 1.4, 2.4, 0.0, 0.1, 0.0, 0.0, 10.5],  # Croatia
+    "CYP": [29.6, 11.8, 0.0, 2.1, 24.2, 6.0, 3.9, 3.2, 14.6, 0.5, 0.0, 0.0, 0.0, 0.0, 1.3, 2.7],  # Cyprus
+    "CZE": [23.9, 13.0, 0.0, 5.0, 18.4, 4.0, 7.8, 3.6, 14.8, 0.5, 0.0, 0.0, 0.0, 0.0, 3.0, 6.0],  # Czech Republic
+    "DNK": [24.6, 22.4, 0.0, 3.5, 20.0, 0.0, 5.7, 4.9, 7.3, 1.7, 0.0, 0.3, 0.0, 0.0, 1.1, 8.4],  # Denmark
+    "EST": [21.0, 3.0, 0.9, 1.7, 22.8, 3.7, 9.5, 5.6, 15.4, 2.2, 0.0, 0.0, 1.2, 0.0, 2.5, 10.5],  # Estonia
+    "FIN": [27.1, 3.3, 2.1, 2.2, 29.6, 2.4, 4.3, 5.6, 11.9, 2.8, 1.3, 0.1, 0.2, 0.0, 1.2, 5.8],  # Finland
+    "FRA": [19.9, 16.6, 0.0, 2.7, 19.9, 2.1, 12.6, 5.5, 10.7, 3.9, 0.0, 0.0, 0.5, 1.9, 2.3, 1.1],  # France
+    "DEU": [19.4, 12.4, 0.0, 3.3, 20.9, 2.7, 6.7, 2.2, 16.6, 1.5, 0.0, 0.0, 0.2, 4.7, 1.7, 7.7],  # Germany
+    "GRC": [41.3, 3.0, 0.0, 0.0, 22.2, 0.0, 4.3, 3.9, 13.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 11.4],  # Greece
+    "HUN": [20.9, 5.7, 0.0, 0.6, 18.6, 2.9, 3.3, 5.7, 15.5, 0.7, 0.0, 0.0, 0.6, 11.9, 4.4, 9.2],  # Hungary
+    "IRL": [16.2, 5.9, 0.0, 3.4, 24.3, 5.5, 8.3, 3.6, 12.1, 2.8, 0.0, 0.0, 0.9, 7.7, 0.0, 9.4],  # Ireland
+    "ITA": [21.0, 11.4, 2.5, 3.0, 22.9, 3.8, 7.5, 2.7, 12.9, 0.8, 0.0, 0.0, 0.0, 0.0, 0.8, 10.7],  # Italy
+    "LVA": [15.1, 4.3, 7.1, 2.8, 28.7, 2.4, 9.2, 1.9, 8.4, 0.4, 1.7, 0.0, 0.0, 12.4, 2.6, 3.3],  # Latvia
+    "LTU": [9.8, 9.4, 8.0, 1.2, 13.1, 5.1, 7.4, 6.8, 10.7, 1.6, 0.0, 0.0, 0.2, 0.0, 9.7, 16.8],  # Lithuania
+    "LUX": [22.1, 12.7, 0.0, 3.6, 18.9, 2.6, 7.0, 2.1, 10.0, 1.8, 0.3, 0.5, 0.7, 3.7, 2.6, 11.5],  # Luxembourg
+    "MLT": [39.9, 1.8, 0.0, 0.6, 20.3, 3.2, 5.4, 4.2, 12.0, 1.0, 0.0, 0.0, 0.1, 1.6, 0.0, 9.9],  # Malta
+    "NLD": [12.8, 19.4, 11.4, 5.0, 19.1, 2.9, 6.1, 2.7, 7.8, 0.8, 0.9, 0.0, 0.2, 0.0, 0.0, 10.7],  # Netherlands
+    "POL": [20.7, 11.7, 0.0, 0.4, 11.4, 2.6, 10.0, 2.3, 12.3, 0.0, 0.0, 0.0, 0.8, 9.8, 4.2, 13.8],  # Poland
+    "PRT": [28.5, 6.5, 4.9, 0.9, 13.6, 3.5, 6.7, 1.9, 10.8, 0.2, 0.0, 0.0, 0.3, 11.1, 0.0, 11.1],  # Portugal
+    "ROU": [44.8, 14.9, 0.0, 2.0, 12.5, 0.8, 5.0, 3.2, 13.1, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.8],  # Romania
+    "SVK": [23.6, 21.0, 0.1, 2.7, 12.8, 2.9, 8.1, 3.8, 10.3, 0.5, 3.1, 0.0, 0.8, 0.0, 1.1, 9.2],  # Slovakia
+    "SVN": [12.9, 7.8, 1.2, 7.1, 26.0, 1.1, 7.8, 4.7, 7.9, 1.3, 0.0, 0.0, 0.7, 0.0, 0.0, 21.6],  # Slovenia
+    "ESP": [40.1, 8.7, 0.0, 1.8, 15.5, 4.7, 7.7, 3.4, 9.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0],  # Spain
+    "SWE": [23.7, 8.5, 0.0, 5.0, 25.2, 1.7, 5.3, 5.4, 9.5, 3.6, 0.0, 0.2, 0.1, 0.0, 0.0, 11.8],  # Sweden
+    "GBR": [16.8, 16.2, 2.2, 3.6, 19.3, 3.0, 6.9, 3.7, 10.4, 2.4, 2.1, 0.1, 0.6, 1.3, 0.0, 11.5],  # United Kingdom
+}
+# Where each Reference Model category goes among the ten waste types. "Other
+# biowaste" is biodegradable waste a country did not call food or garden; the IPCC
+# groups other organic putrescible waste with garden waste (2006 Guidelines, Vol.5
+# Ch.3, Table 3.3), so it goes to green. The model has no rubber category; any rubber
+# sits in its "other".
+ERM_TO_WASTE_TYPE = {
+    "food": "food",
+    "garden": "green",
+    "other_biowaste": "green",
+    "wood": "wood",
+    "paper_cardboard": "paper_cardboard",
+    "textiles": "textiles",
+    "glass": "glass",
+    "metals": "metal",
+    "plastics": "plastic",
+    "weee": "other",
+    "rubble_soil": "other",
+    "batteries": "other",
+    "hazardous": "other",
+    "fines": "other",
+    "inerts": "other",
+    "other": "other",
+}
+# Rows of WASTE_FRACTIONS_COUNTRY whose cited source says they describe waste
+# generated (checked 2026-11-11), for countries the Reference Model does not cover.
+# They are read from that table, not copied. Bulgaria and Sweden are generated rows
+# too, but the Reference Model covers them. Left out: Moldova (IPCC mixed columns
+# from two surveys) and Russia (plastics dropped, and its inventory does not say what
+# waste the mix describes). Most other rows are surveys of waste generated or
+# collected, often one city's, and were not checked.
+GENERATED_ROWS_FROM_IPCC_TABLE = {
+    "GHA": "Ghana NIR 2015: composition of the municipal waste generated in 2012",
+    "ZWE": "Zimbabwe Third National Communication 2018: solid waste generated in 2007, mean of 11 cities",
+}
+# Brazil's national mix serves both tables: Brazil recycles and composts little, so the
+# waste collected is close to the waste landfilled. Abrelpe 2020, as printed in the
+# national plan (Planares 2022, annex to Decreto 11.043, pp.18-19, Grafico 3): about
+# 200 municipal studies of the waste collected, weighted by income band. Its organic
+# 45.3 (food, green waste and wood) is split 85.9/12.2/1.9 as measured in Minas Gerais
+# in 2015 (FEAM, 170 municipalities, Tabela 7); its textiles 5.6 include leather and
+# rubber; other is multilayer packaging 1.4 and rejects 15.5, mostly sanitary waste.
+BRAZIL_ABRELPE_2020 = [38.90, 5.53, 0.87, 10.4, 5.6, 16.8, 2.3, 2.7, 0.0, 16.9]
+BRAZIL_ABRELPE_2020_SOURCE = (
+    "Abrelpe 2020 via Planares 2022 (Decreto 11.043 annex, Grafico 3): waste collected, "
+    "about 200 municipal studies; organics split by FEAM Minas Gerais 2015"
+)
+
+# Generated mixes from national sources, in percent and WASTE_TYPES order, each
+# checked against its source (2026-11-11). Where a source lumps organics, the lump
+# is in food unless the source or a named study splits it.
+WASTE_FRACTIONS_GENERATED_OWN = {
+    "BRA": (BRAZIL_ABRELPE_2020, BRAZIL_ABRELPE_2020_SOURCE),
+    "CHE": (
+        [22.5, 17.2, 0.0, 26.2, 2.3, 7.0, 1.9, 7.3, 0.0, 15.6],
+        "BAFU waste-bag survey 2022 (Table 8) applied to the 321 kg a person burned, plus "
+        "the 350 kg separately collected (BAFU, Abfallmengen und Recycling 2022). The 159 kg "
+        "of separately collected biogenic waste is split 26.9/69.8 food/garden as in BAFU's "
+        "green-waste study 2022/23.",
+    ),
+    "DZA": (
+        [53.6, 0.0, 0.0, 6.8, 4.5, 15.3, 1.7, 1.0, 0.9, 16.2],
+        "Algeria National Waste Agency, household waste characterisation 2018/2019 "
+        "(Figure 14): collected household waste in four wilayas, four seasons. Organic is "
+        "lumped; nappies (11.8) are other.",
+    ),
+    "HKG": (
+        [21.4, 1.4, 1.5, 23.5, 2.7, 16.5, 18.6, 1.6, 0.2, 12.8],
+        "Hong Kong EPD, Waste Statistics for 2022: MSW landfilled (Plates 2.8-2.9) plus "
+        "recovered (Plates 3.1, 3.3). Metal is mostly 885 kt of recovered ferrous scrap.",
+    ),
+    "PER": (
+        [52.4, 3.6, 0.0, 8.2, 1.1, 11.5, 3.1, 2.9, 0.5, 16.5],
+        "Peru MINAM SIGERSOL 2023, composition of household waste generated (open data, "
+        "1,891 districts by tonnage). Sanitary waste, toilet paper included, is other.",
+    ),
+    "USA": (
+        [21.6, 12.1, 6.2, 23.1, 5.8, 12.2, 8.8, 4.2, 3.1, 2.9],
+        "US EPA, Advancing Sustainable Materials Management: 2018 Tables and Figures, "
+        "Table 1: generation before recycling, composting, combustion or landfill.",
+    ),
+    "ZMB": (
+        [51.0, 0.0, 0.0, 6.0, 4.0, 14.0, 9.0, 4.0, 0.0, 12.0],
+        "TNO for CTCN 2022, circular-economy roadmap for Zambia, baseline (Figure 5): 90 "
+        "household samples in Lusaka, Kitwe and Livingstone, 2021. Organic is lumped.",
+    ),
+}
+WASTE_FRACTIONS_GENERATED_COUNTRY = pd.concat(
+    [
+        pd.DataFrame.from_dict(ERM_2015_COMPOSITION, orient="index", columns=list(ERM_2015_COLUMNS))
+        .T.groupby(ERM_TO_WASTE_TYPE).sum().T
+        .reindex(columns=list(WASTE_TYPES), fill_value=0.0),
+        WASTE_FRACTIONS_COUNTRY.loc[list(GENERATED_ROWS_FROM_IPCC_TABLE)].reindex(columns=list(WASTE_TYPES)),
+        pd.DataFrame.from_dict(
+            {iso3: shares for iso3, (shares, _) in WASTE_FRACTIONS_GENERATED_OWN.items()},
+            orient="index",
+            columns=list(WASTE_TYPES),
+        ),
+    ]
+).sort_index()
+WASTE_FRACTIONS_GENERATED_SOURCES = {
+    **{iso3: ERM_2015_SOURCE for iso3 in ERM_2015_COMPOSITION},
+    **{iso3: f"IPCC 2019 Table 2A.2, from the {source}" for iso3, source in GENERATED_ROWS_FROM_IPCC_TABLE.items()},
+    **{iso3: source for iso3, (_, source) in WASTE_FRACTIONS_GENERATED_OWN.items()},
+}
+
+# Rows of WASTE_FRACTIONS_COUNTRY whose cited source says they describe waste sent to
+# landfill (checked 2026-11-11). They are read from that table, not copied. Left out:
+# inventory rows that their inventory calls generated (Bulgaria, Moldova, Russia,
+# Sweden, Zimbabwe), whose numbers are not in the inventory cited (Germany, the
+# Netherlands), or whose inventory could not be read (Turkiye, Lithuania, Slovenia);
+# rows only inferred to be disposed (Australia, Portugal, Denmark); and three rows
+# replaced below by their sources read again: New Zealand (MfE 2020), Latvia (IPCC put
+# its inventory's 47.9% organic waste into "other", so food shows 0) and Italy
+# (corrected in the 2023 reissue).
+DISPOSED_ROWS_FROM_IPCC_TABLE = {
+    "CHE": "Switzerland NIR: municipal waste going to landfill, 2010 onward; its plastic includes other inert waste",
+    "CZE": "Czechia NIR: municipal waste in landfills, from landfill surveys in 2001 and 2005-09",
+    "FRA": "France NIR (2019 edition): waste stored in non-hazardous landfills, 2010",
+    "GBR": (
+        "UK NIR 2018: mixed municipal waste (EWC 20 03 01) sorted at landfills in England "
+        "and Wales in 2010-11 (Resource Futures WR1003); unchanged in the UK NID 2026, "
+        "Annex Table A 5.1.61"
+    ),
+    "HRV": "Croatia NIR: mixed municipal waste (EWC 20 03 01) sent to landfill, 2015-16",
+    "IRL": "Ireland NIR 2018: waste landfilled, 2016",
+    "ISL": "Iceland NIR: waste landfilled at Alfsnes (Sorpa samples); plastic, metal and glass are in other",
+    "LUX": "Luxembourg NIR: mixed residual municipal waste sent to landfill",
+    "POL": "Poland NIR: municipal waste landfilled, from facility reports",
+    "USA": "US NIR 2018: EPA Facts and Figures 2014, municipal waste landfilled by material",
+}
+# Disposed mixes from national sources and inventories, in percent and WASTE_TYPES
+# order, each checked against its source (2026-11-11).
+WASTE_FRACTIONS_DISPOSED_OWN = {
+    "BRA": (BRAZIL_ABRELPE_2020, BRAZIL_ABRELPE_2020_SOURCE + "; collected waste, little diverted"),
+    "CHL": (
+        [57.6, 0.0, 0.0, 10.3, 0.0, 10.8, 2.0, 3.2, 0.0, 16.2],
+        "ImplementaSur for MMA 2019, Grafico 2 (from SUBDERE 2018): household and similar "
+        "waste collected, 2017; about 1% is diverted. Organic is lumped. Built from a "
+        "survey of municipalities, not a sort.",
+    ),
+    "HKG": (
+        [29.7, 1.7, 1.9, 20.2, 3.5, 21.3, 2.2, 1.9, 0.0, 17.7],
+        "Hong Kong EPD, Waste Statistics for 2022, Plates 2.8-2.9: MSW disposed of at landfills.",
+    ),
+    "LVA": (
+        [47.90, 0.0, 2.11, 6.40, 3.35, 8.54, 2.36, 20.64, 0.0, 8.69],
+        "Latvia NIR 2017, Table 7.7 (from Virsma 2011): waste sampled at the four largest "
+        "landfills. Organic 47.9 includes hygiene waste and is not split; textiles include "
+        "rubber. Glass 20.64 rests on Daibe samples of 35-62% glass, which look doubtful. "
+        "IPCC put the organic into other.",
+    ),
+    "NZL": (
+        [9.0, 5.7, 12.6, 5.9, 5.0, 8.3, 3.5, 1.8, 2.1, 46.1],
+        "NZ Ministry for the Environment 2020, national average composition of waste "
+        "disposed of to Class 1 landfills, 2018 (Table 3.1). Includes construction waste; "
+        "other holds rubble 20.1, sanitary paper 2.5 and sewage sludge 1.9.",
+    ),
+    "PAN": (
+        [33.0, 0.0, 2.1, 13.7, 6.3, 17.2, 4.5, 3.0, 0.1, 20.1],
+        "Panama AAUD, national waste plan 2017-2027, Tabla 8: household waste sampled at 31 "
+        "disposal sites, 2016-17. Organic is lumped; tissue and nappies (9.4) are other.",
+    ),
+    "TTO": (
+        [20.6, 11.8, 0.0, 18.0, 6.4, 17.4, 2.8, 5.5, 0.0, 17.6],
+        "SWMCOL 2023, Trinidad waste characterisation, final results: unsorted waste at the "
+        "four landfills, 2022-23. Beverage containers split by weight; sanitary textiles, "
+        "construction waste and composites are other.",
+    ),
+    "AUT": (
+        [35.2, 4.8, 0.0, 12.0, 6.0, 10.0, 3.0, 4.0, 0.0, 24.0],
+        "Austria NID 2025 (Umweltbundesamt REP-0964), Table 319, 2008 column: residual "
+        "waste landfilled untreated, in its last year. The printed shares sum to 99. "
+        "Biogenic components (40) are split 88.1/11.9 food/garden, as measured in the "
+        "Upper Austria residual-waste analysis 2018/19; composites (10), hygiene "
+        "products (8), minerals (3), residual fraction (2) and hazardous waste (1) are other.",
+    ),
+    "ESP": (
+        [37.27, 7.07, 2.02, 16.68, 10.62, 13.95, 3.43, 4.95, 0.0, 4.01],
+        "Spain NID 2026, Annex V, Tabla AV.18, 2012-2024: mixed waste not collected "
+        "separately (residuos masa) that goes to landfill. Metal is ferrous 2.86 plus "
+        "non-ferrous 0.57; textiles include sanitary textiles.",
+    ),
+    "ITA": (
+        [21.9, 5.6, 1.6, 23.9, 3.0, 11.8, 2.3, 6.4, 0.0, 23.5],
+        "IPCC 2019 Table 2A.2 as reissued in July 2023, Italy, from the Italy NIR 2018. "
+        "The 2019 printing, which WASTE_FRACTIONS_COUNTRY keeps, had food 12.6, paper "
+        "39.2 and plastic 27.6.",
+    ),
+}
+WASTE_FRACTIONS_DISPOSED_COUNTRY = pd.concat(
+    [
+        WASTE_FRACTIONS_COUNTRY.loc[list(DISPOSED_ROWS_FROM_IPCC_TABLE)].reindex(columns=list(WASTE_TYPES)),
+        pd.DataFrame.from_dict(
+            {iso3: shares for iso3, (shares, _) in WASTE_FRACTIONS_DISPOSED_OWN.items()},
+            orient="index",
+            columns=list(WASTE_TYPES),
+        ),
+    ]
+).sort_index()
+WASTE_FRACTIONS_DISPOSED_SOURCES = {
+    **{iso3: f"IPCC 2019 Table 2A.2, from the {source}" for iso3, source in DISPOSED_ROWS_FROM_IPCC_TABLE.items()},
+    **{iso3: source for iso3, (_, source) in WASTE_FRACTIONS_DISPOSED_OWN.items()},
+}
+
+
+def waste_composition_by_basis(iso3, basis):
+    """A country's generated or disposed mix, as fractions summing to 1, or None.
+
+    ``basis`` is "generated" (all municipal waste, before recycling, composting or
+    burning) or "disposed" (the waste that reaches a landfill or dump). Returns None
+    when the country has no row of that kind, so the caller chooses its own fallback.
+    The row's source is in WASTE_FRACTIONS_GENERATED_SOURCES or
+    WASTE_FRACTIONS_DISPOSED_SOURCES.
+
+    Nothing in SWEET calls this yet: waste_composition_for() serves every path.
+    """
+    tables = {
+        "generated": WASTE_FRACTIONS_GENERATED_COUNTRY,
+        "disposed": WASTE_FRACTIONS_DISPOSED_COUNTRY,
+    }
+    if basis not in tables:
+        raise ValueError(f"basis must be 'generated' or 'disposed', not {basis!r}")
+    table = tables[basis]
+    if iso3 not in table.index:
+        return None
+    row = table.loc[iso3, :]
+    return row / row.sum()
+
+
+REGION_LOOKUP = {
     "China": "Eastern Asia",
     "Japan": "Eastern Asia",
     "South Korea": "Eastern Asia",
@@ -683,12 +999,12 @@ region_lookup = {
     "Mauritius": "Eastern Africa",
     "Antarctica": "South America",
 }
-region_lookup_iso3 = {}
-for country in region_lookup:
-    iso3 = country_to_iso3[country]
-    region_lookup_iso3[iso3] = region_lookup[country]
+REGION_LOOKUP_ISO3 = {}
+for country in REGION_LOOKUP:
+    iso3 = COUNTRY_TO_ISO3[country]
+    REGION_LOOKUP_ISO3[iso3] = REGION_LOOKUP[country]
 # tonnes/cap/yr: IPCC 2019 Refinement, Vol. 5 Ch. 2, Table 2.1 (Updated)
-msw_per_capita_defaults = {
+MSW_PER_CAPITA_DEFAULTS = {
     "Australia and New Zealand": 0.6,
     "Caribbean": 0.78,
     "Central America": 0.58,
@@ -711,11 +1027,11 @@ msw_per_capita_defaults = {
     "Western Asia": 0.69,
     "Western Europe": 0.59,
 }
-msw_per_capita_defaults = {
-    key: (value / 365) * 1000 for key, value in msw_per_capita_defaults.items()
+MSW_PER_CAPITA_DEFAULTS = {
+    key: (value / 365) * 1000 for key, value in MSW_PER_CAPITA_DEFAULTS.items()
 }  # convert from tons/year to kg/day
 # tonnes/cap/yr: IPCC 2019 Refinement, Vol. 5 Ch. 2, Table 2A.1 (Updated), 2010 column
-msw_per_capita_country = {
+MSW_PER_CAPITA_COUNTRY = {
     "Tajikistan": 0.32,
     "Turkmenistan": 0.36,
     "China": 0.37,
@@ -886,17 +1202,17 @@ msw_per_capita_country = {
     "Macao": 0.62,
 }
 
-msw_per_capita_country = {
-    key: (value / 365) * 1000 for key, value in msw_per_capita_country.items()
+MSW_PER_CAPITA_COUNTRY = {
+    key: (value / 365) * 1000 for key, value in MSW_PER_CAPITA_COUNTRY.items()
 }  # convert from tons/year to kg/day
-msw_per_capita_country = {
-    country_to_iso3[country]: value for country, value in msw_per_capita_country.items()
+MSW_PER_CAPITA_COUNTRY = {
+    COUNTRY_TO_ISO3[country]: value for country, value in MSW_PER_CAPITA_COUNTRY.items()
 }
-msw_per_capita_city = {"Hong Kong": 0.93, "Macao": 0.62}
-msw_per_capita_city = {
-    key: (value / 365) * 1000 for key, value in msw_per_capita_city.items()
+MSW_PER_CAPITA_CITY = {"Hong Kong": 0.93, "Macao": 0.62}
+MSW_PER_CAPITA_CITY = {
+    key: (value / 365) * 1000 for key, value in MSW_PER_CAPITA_CITY.items()
 }  # convert from tons/year to kg/day
-k_defaults = {
+K_DEFAULTS = {
     "Dry": {
         "food": 0.1,
         "diapers": 0.1,
@@ -945,7 +1261,7 @@ k_defaults = {
 }
 
 
-# k_defaults = pd.DataFrame(k_defaults).T
+# K_DEFAULTS = pd.DataFrame(K_DEFAULTS).T
 # Function to get precipitation zone from annual rainfall
 def get_precipitation_zone(rainfall):
     # Unit is mm
@@ -970,25 +1286,57 @@ L_0 = {
     "wood": 200,
     "rubber": 100,
 }
-oxidation_factor = {
+OXIDATION_FACTOR = {
     "with_lfg": {
-        "landfill": 0.22,
-        "controlled_dumpsite": 0.1,
-        "dumpsite": 0,
-        "remediated_to_landfill": 0.18,
+        **oxidation.OX_WITH_CAPTURE,
+        "remediated_to_landfill": oxidation.OX_REMEDIATED_TO_LANDFILL,
     },
     "without_lfg": {
-        "landfill": 0.1,
-        "controlled_dumpsite": 0.05,
-        "dumpsite": 0,
-        "remediated_to_landfill": 0.1,
+        **oxidation.OX_NO_CAPTURE,
+        # Upgraded to a landfill, but without capture: a landfill's value.
+        "remediated_to_landfill": oxidation.OX_NO_CAPTURE["landfill"],
     },
 }
 
-mef_anaerobic = 0.26 / 1000 * 1.1023  
-ch4_to_co2e = 28
-gas_capture_efficiency = {"landfill": 0.6, "controlled_dumpsite": 0.45, "dumpsite": 0}
-landfill_default_regions = set(
+# t CH4 per tonne digested (0.26 kg per short ton, EPA WARM AD chapter, 100% food
+# waste, via the SWEET Excel). Methane, unlike the compost factor, which is CO2e.
+# The Excel notes it leaves out methane leakage from the AD plant itself.
+# decision: diversion-emission-factors
+MEF_ANAEROBIC = 0.26 / 1000 * SHORT_TONS_PER_TONNE
+CH4_TO_CO2E = GWP100_CH4
+GAS_CAPTURE_EFFICIENCY = gas_capture.GAS_CAPTURE_EFFICIENCY
+
+# Fugitive CH4 from composting, in t CO2e per short ton of fresh feedstock (EPA
+# WARM, Composting chapter, after Amlinger et al. 2008), via the SWEET Excel
+# (v4.0.2 and v5.0, Assumptions, "Methane Emission Factor-Composting").
+COMPOST_EF_FOOD = 0.0055
+COMPOST_EF_GREEN = 0.0139
+# The Excel's "30% mass reduction from evaporation losses to produce compost
+# feedstock": the factor applies to the 70% left.
+COMPOST_MASS_AFTER_EVAPORATION = 0.7
+
+
+def compost_emission_factor(food, green):
+    """Compost emission factor, in t CO2e per tonne composted -- not methane.
+
+    The food and green factors weighted by the food/green split, converted from
+    per short ton to per tonne, on the mass left after evaporation. Neither
+    multiplier converts methane to CO2e: ``City.estimate_diversion_emissions``
+    adds it without the x28 it gives anaerobic digestion, and
+    ``City.sum_landfill_emissions`` divides the sum by ``GWP100_CH4``. As methane
+    this is about 0.2 kg CH4/t for a typical split, against IPCC 2006's 4 g CH4/kg
+    wet default.
+
+    ``food`` and ``green`` are shares (any common scale), as scalars or Series.
+    The caller handles a zero sum, as each did before this was one function.
+    """
+    return (
+        COMPOST_EF_FOOD * food / (food + green)
+        + COMPOST_EF_GREEN * green / (food + green)
+    ) * SHORT_TONS_PER_TONNE * COMPOST_MASS_AFTER_EVAPORATION
+
+
+LANDFILL_DEFAULT_REGIONS = set(
     [
         "Eastern Asia",
         "Eastern Europe",
@@ -1002,7 +1350,10 @@ landfill_default_regions = set(
 # Does this mean...waste that isn't diverted? But also is landfilled, as opposed to untracked?
 # These are from IPCC. SWEET has Central and Southern Asia, while IPCC has south central and western; using south central for western here.
 # Africa is a single average and rest of oceania is from aus/nz
-fraction_open_dumped = {
+# IPCC 2019 Table 2.1 (Updated) gives Central Asia and Rest of Oceania no split. They have no
+# row here (they used to be filled with 100% dumped), so a place there with no split of its own
+# falls through to site_type_defaults, the rule every other unknown site type uses.
+FRACTION_OPEN_DUMPED = {
     "Australia and New Zealand": 0.0,
     "Caribbean": 0.03,
     "Central America": 0.13,
@@ -1018,10 +1369,8 @@ fraction_open_dumped = {
     "Western Africa": 0.0,
     "Western Asia": 0.11,
     "Western Europe": 0.0,
-    "Rest of Oceania": 1.0, # np.nan
-    "Central Asia": 1.0, # np.nan
 }
-fraction_landfilled = {
+FRACTION_LANDFILLED = {
     "Australia and New Zealand": 0.69,
     "Caribbean": 0.78,
     "Central America": 0.62,
@@ -1037,10 +1386,8 @@ fraction_landfilled = {
     "Western Africa": 0.64,
     "Western Asia": 0.68,
     "Western Europe": 0.08,
-    "Rest of Oceania": 0.0,  # np.nan
-    "Central Asia": 0.0,  # np.nan
 }
-fraction_incinerated = {
+FRACTION_INCINERATED = {
     "Australia and New Zealand": 0.04,
     "Caribbean": 0.0,
     "Central America": 0.0,
@@ -1061,7 +1408,7 @@ fraction_incinerated = {
     "Western Europe": 0.40,
     "Southern Asia": 0.0,  # np.nan
 }
-fraction_composted = {
+FRACTION_COMPOSTED = {
     "Australia and New Zealand": 0.0,
     "Caribbean": 0.01,
     "Central America": 0.0,
@@ -1084,7 +1431,7 @@ fraction_composted = {
     "Southern Asia": 0.0,  # np.nan
 }
 # Includes recycling...sometimes, seems like junk. Also, don't try adding this stuff to 100.
-fraction_unspecified = {
+FRACTION_UNSPECIFIED = {
     "Australia and New Zealand": 0.27,
     "Caribbean": 0.18,
     "Central America": 0.25,
@@ -1106,7 +1453,7 @@ fraction_unspecified = {
     "Western Europe": 0.31,
     "Southern Asia": 0.0,  # np.nan
 }
-fraction_open_dumped_country = {
+FRACTION_OPEN_DUMPED_COUNTRY = {
     "Japan": 0.0,
     "South Korea": 0.0,
     "Singapore": 0.0,
@@ -1193,11 +1540,11 @@ fraction_open_dumped_country = {
     "New Zealand": 0.0,
     "Nigeria": 1.0,
 }
-fraction_open_dumped_country = {
-    country_to_iso3[country]: value
-    for country, value in fraction_open_dumped_country.items()
+FRACTION_OPEN_DUMPED_COUNTRY = {
+    COUNTRY_TO_ISO3[country]: value
+    for country, value in FRACTION_OPEN_DUMPED_COUNTRY.items()
 }
-fraction_landfilled_country = {
+FRACTION_LANDFILLED_COUNTRY = {
     "Japan": 0.01,
     "South Korea": 0.18,
     "Singapore": 0.03,
@@ -1284,13 +1631,13 @@ fraction_landfilled_country = {
     "New Zealand": 0.85,
     "Nigeria": 0.0,
 }
-fraction_landfilled_country = {
-    country_to_iso3[country]: value
-    for country, value in fraction_landfilled_country.items()
+FRACTION_LANDFILLED_COUNTRY = {
+    COUNTRY_TO_ISO3[country]: value
+    for country, value in FRACTION_LANDFILLED_COUNTRY.items()
 }
 
 
-def disposal_split_for(iso3, region):
+def disposal_split_for(iso3, region, income_id=None):
     """Default disposal split for a city with no landfill data of its own.
 
     Returns the shares of disposed waste sent to ``landfill_w_capture``,
@@ -1299,7 +1646,9 @@ def disposal_split_for(iso3, region):
     with neither is all landfill where a site of unknown type is assumed a
     sanitary landfill (``site_type_defaults.landfill_is_default``, Climate TRACE's
     rule: high income, or a region or country it names), and all dumpsite
-    elsewhere.
+    elsewhere. ``income_id`` is the country's World Bank income group, from the
+    caller; SWEET holds no income table, so without one only region and named
+    countries decide.
 
     Southern Asia, South-Eastern Asia and Southern Africa have no regional row
     (the other regional tables carry them as ``0.0  # np.nan``), so their
@@ -1312,8 +1661,8 @@ def disposal_split_for(iso3, region):
     city in the same country.
     """
     for key, dumped, landfilled in (
-        (iso3, fraction_open_dumped_country, fraction_landfilled_country),
-        (region, fraction_open_dumped, fraction_landfilled),
+        (iso3, FRACTION_OPEN_DUMPED_COUNTRY, FRACTION_LANDFILLED_COUNTRY),
+        (region, FRACTION_OPEN_DUMPED, FRACTION_LANDFILLED),
     ):
         dumpsite = dumped.get(key, 0.0)
         landfill = landfilled.get(key, 0.0)
@@ -1327,7 +1676,7 @@ def disposal_split_for(iso3, region):
     # Imported here: site_type_defaults imports this module.
     from SWEET_python.site_type_defaults import landfill_is_default
 
-    landfills = landfill_is_default(iso3)
+    landfills = landfill_is_default(iso3, income_id)
     return {
         "landfill_w_capture": 0.0,
         "landfill_wo_capture": 1.0 if landfills else 0.0,
@@ -1335,7 +1684,7 @@ def disposal_split_for(iso3, region):
     }
 
 
-fraction_incinerated_country = {
+FRACTION_INCINERATED_COUNTRY = {
     "Japan": 0.76,
     "South Korea": 0.22,
     "Singapore": 0.4,
@@ -1421,11 +1770,11 @@ fraction_incinerated_country = {
     "Australia": 0.08,
     "New Zealand": 0.0,
 }
-fraction_incinerated_country = {
-    country_to_iso3[country]: value
-    for country, value in fraction_incinerated_country.items()
+FRACTION_INCINERATED_COUNTRY = {
+    COUNTRY_TO_ISO3[country]: value
+    for country, value in FRACTION_INCINERATED_COUNTRY.items()
 }
-fraction_composted_country = {
+FRACTION_COMPOSTED_COUNTRY = {
     "Japan": 0.0,
     "South Korea": 0.0,
     "Singapore": 0.0,
@@ -1511,11 +1860,11 @@ fraction_composted_country = {
     "Australia": 0.0,
     "New Zealand": 0.0,
 }
-fraction_composted_country = {
-    country_to_iso3[country]: value
-    for country, value in fraction_composted_country.items()
+FRACTION_COMPOSTED_COUNTRY = {
+    COUNTRY_TO_ISO3[country]: value
+    for country, value in FRACTION_COMPOSTED_COUNTRY.items()
 }
-fraction_unspecified_country = {
+FRACTION_UNSPECIFIED_COUNTRY = {
     "Japan": 0.22,
     "South Korea": 0.61,
     "Singapore": 0.57,
@@ -1601,12 +1950,12 @@ fraction_unspecified_country = {
     "Australia": 0.4,
     "New Zealand": 0.15,
 }
-fraction_unspecified_country = {
-    country_to_iso3[country]: value
-    for country, value in fraction_unspecified_country.items()
+FRACTION_UNSPECIFIED_COUNTRY = {
+    COUNTRY_TO_ISO3[country]: value
+    for country, value in FRACTION_UNSPECIFIED_COUNTRY.items()
 }
 
-growth_rate_country = {
+GROWTH_RATE_COUNTRY = {
     "ABW": 0.3935,
     "AFE": 2.7121,
     "AFG": 2.9404,
@@ -1880,40 +2229,72 @@ growth_rate_country = {
 # for key in dicts check if in the csv
 # for name in iso3 check if in the region lookup
 
+# The names these tables had before they were UPPER_CASE. Climate TRACE imports
+# region_lookup_iso3, waste_composition_for, waste_fraction_defaults,
+# landfill_default_regions, gas_capture_efficiency and oxidation_factor, and
+# WasteMAP imports waste_fractions_country and country_to_iso3, so they stay as
+# aliases to the same objects. New code uses the UPPER_CASE names.
+country_to_iso3 = COUNTRY_TO_ISO3
+waste_fraction_defaults = WASTE_FRACTION_DEFAULTS
+waste_fractions_country = WASTE_FRACTIONS_COUNTRY
+region_lookup = REGION_LOOKUP
+region_lookup_iso3 = REGION_LOOKUP_ISO3
+msw_per_capita_defaults = MSW_PER_CAPITA_DEFAULTS
+msw_per_capita_country = MSW_PER_CAPITA_COUNTRY
+msw_per_capita_city = MSW_PER_CAPITA_CITY
+k_defaults = K_DEFAULTS
+oxidation_factor = OXIDATION_FACTOR
+mef_anaerobic = MEF_ANAEROBIC
+ch4_to_co2e = CH4_TO_CO2E
+gas_capture_efficiency = GAS_CAPTURE_EFFICIENCY
+landfill_default_regions = LANDFILL_DEFAULT_REGIONS
+fraction_open_dumped = FRACTION_OPEN_DUMPED
+fraction_landfilled = FRACTION_LANDFILLED
+fraction_incinerated = FRACTION_INCINERATED
+fraction_composted = FRACTION_COMPOSTED
+fraction_unspecified = FRACTION_UNSPECIFIED
+fraction_open_dumped_country = FRACTION_OPEN_DUMPED_COUNTRY
+fraction_landfilled_country = FRACTION_LANDFILLED_COUNTRY
+fraction_incinerated_country = FRACTION_INCINERATED_COUNTRY
+fraction_composted_country = FRACTION_COMPOSTED_COUNTRY
+fraction_unspecified_country = FRACTION_UNSPECIFIED_COUNTRY
+growth_rate_country = GROWTH_RATE_COUNTRY
+
+
 # countries = set(pd.read_csv(current_dir / 'iso3.csv')['name'].to_list())
 # isos = set(pd.read_csv(current_dir / 'iso3.csv')['iso3'].to_list())
-# for c in region_lookup:
+# for c in REGION_LOOKUP:
 #     if c not in countries:
 #         print(c)
 # for c in countries:
-#     if c not in region_lookup:
+#     if c not in REGION_LOOKUP:
 #         print(c)
 
-# for c in waste_fractions_country.index:
+# for c in WASTE_FRACTIONS_COUNTRY.index:
 #     if c not in isos:
 #         print(c)
 
-# for c in fraction_open_dumped_country:
+# for c in FRACTION_OPEN_DUMPED_COUNTRY:
 #     if c not in isos:
 #         print(c)
 
-# for c in fraction_landfilled_country:
+# for c in FRACTION_LANDFILLED_COUNTRY:
 #     if c not in isos:
 #         print(c)
 
-# for c in fraction_incinerated_country:
+# for c in FRACTION_INCINERATED_COUNTRY:
 #     if c not in isos:
 #         print(c)
 
-# for c in fraction_composted_country:
+# for c in FRACTION_COMPOSTED_COUNTRY:
 #     if c not in isos:
 #         print(c)
 
-# for c in fraction_unspecified_country:
+# for c in FRACTION_UNSPECIFIED_COUNTRY:
 #     if c not in isos:
 #         print(c)
 
-# for c in msw_per_capita_country:
+# for c in MSW_PER_CAPITA_COUNTRY:
 #     if c not in isos:
 #         print(c)
 

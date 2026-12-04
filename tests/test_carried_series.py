@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 from SWEET_python.city_params import (
+    CAPTURE_FILL_COLUMN,
     GAS_EFF_OPTIONS,
     _build_oxidation_series,
     _carried_series,
@@ -125,3 +126,49 @@ def test_undated_oxidation_is_one_value_in_every_year():
                          "reported_emissions_year": [2020, np.nan]})
     series = _build_oxidation_series(0.05, rows.iloc[0], rows, YEARS)
     assert np.allclose(series.to_numpy(), 0.2)
+
+
+# ---- a caller's value for the years without a report ---- #
+
+
+def test_a_fill_value_takes_the_place_of_carrying():
+    """Reported years keep their values; before, between and after them, the fill."""
+    series = _carried_series([2010, 2015], [0.5, 0.7], YEARS, fill=0.6)
+    assert series.loc[1990] == 0.6       # before the first report
+    assert series.loc[2010] == 0.5
+    assert series.loc[2012] == 0.6       # a gap
+    assert series.loc[2015] == 0.7
+    assert series.loc[2040] == 0.6       # after the latest report
+
+
+@pytest.mark.parametrize("fill", [None, np.nan])
+def test_no_fill_value_keeps_carrying(fill):
+    series = _carried_series([2010, 2015], [0.5, 0.7], YEARS, fill=fill)
+    assert series.loc[1990] == 0.5 and series.loc[2012] == 0.5 and series.loc[2040] == 0.7
+
+
+def test_a_fill_value_with_nothing_reported_is_used_in_every_year():
+    assert (_carried_series([2010], [np.nan], YEARS, fill=0.6) == 0.6).all()
+
+
+def test_gas_capture_takes_the_fill_column_after_the_last_report():
+    """Climate TRACE's GHGRP sites: each reported year its own capture, the site's
+    average after the last report instead of the last report carried to 2050."""
+    average = float(np.mean(list(POLK.values())))
+    rows = _rows(POLK, reported_emissions_year=list(POLK), **{CAPTURE_FILL_COLUMN: average})
+    _, _, gce = _resolve_gas_capture(True, "Sanitary Landfill", pd.Series(dtype=object), rows, YEARS)
+    assert gce.loc[2019] == 0.67 and gce.loc[2023] == 0.76
+    assert gce.loc[2024] == pytest.approx(average) and gce.loc[2050] == pytest.approx(average)
+    assert gce.loc[1990] == pytest.approx(average)
+
+
+def test_a_blank_fill_column_keeps_carrying():
+    rows = _rows(POLK, reported_emissions_year=list(POLK), **{CAPTURE_FILL_COLUMN: np.nan})
+    _, _, gce = _resolve_gas_capture(True, "Sanitary Landfill", pd.Series(dtype=object), rows, YEARS)
+    assert gce.loc[1990] == 0.58 and gce.loc[2040] == 0.76
+
+
+def test_oxidation_ignores_the_fill_column():
+    rows = _rows({2013: 0.10, 2020: 0.22}, column="oxidation", **{CAPTURE_FILL_COLUMN: 0.5})
+    series = _build_oxidation_series(0.1, rows.iloc[0], rows, YEARS)
+    assert series.loc[1980] == 0.10 and series.loc[2045] == 0.22
