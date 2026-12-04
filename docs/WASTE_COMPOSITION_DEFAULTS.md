@@ -28,7 +28,7 @@ city model takes diversion out twice.
 
 | Name | What it is | Who reads it |
 |---|---|---|
-| `WASTE_FRACTIONS_COUNTRY` | IPCC 2019 Refinement, Vol.5 Ch.2, Table 2A.2: one row per country (78) | `waste_composition_for()`, every path, today |
+| `WASTE_FRACTIONS_COUNTRY` | IPCC 2019 Refinement, Vol.5 Ch.2, Table 2A.2: one row per country (78), plus the `WASTE_FRACTIONS_COUNTRY_ADDED` rows (79 in all) | `waste_composition_for()`, every path, today |
 | `WASTE_FRACTIONS_COUNTRY_ADDED` | Countries the IPCC table lacks, from national sources (Kyrgyzstan) | joined to `WASTE_FRACTIONS_COUNTRY`, so read the same way |
 | `WASTE_FRACTION_DEFAULTS` | IPCC 2019 Table 2.3: one row per region | `waste_composition_for()`, when a country has no usable row |
 | `WASTE_FRACTIONS_GENERATED_COUNTRY` | generated mixes, each with a source | nothing yet; `waste_composition_by_basis(iso3, "generated")` |
