@@ -260,6 +260,34 @@ def test_fuzz_solver_matches_exact_oracle():
     assert invalid == 0
 
 
+def test_costs_steer_the_split_and_never_whether_it_fits():
+    """`costs` makes the max-flow split take the cheaper types first; the advanced
+    DST's rerouting costs each type the number of pathways that can take it.
+    Without costs every type costs 0 and the split is any that fits."""
+    waste = {"paper_cardboard": 0.3, "plastic": 0.2}
+    elig = {"compost": {"paper_cardboard"}, "recycling": {"paper_cardboard", "plastic"}}
+    targets = {"recycling": 0.2}
+    contention = {"paper_cardboard": 2, "plastic": 1}
+
+    res = solve_allocation(waste, targets, elig, ("compost", "recycling"), costs=contention)
+    assert res["allocation"]["recycling"] == {"plastic": pytest.approx(0.2)}
+    flipped = {"paper_cardboard": 1, "plastic": 2}
+    res = solve_allocation(waste, targets, elig, ("compost", "recycling"), costs=flipped)
+    assert res["allocation"]["recycling"] == {"paper_cardboard": pytest.approx(0.2)}
+
+    rng = random.Random(20261204)
+    for _ in range(500):
+        waste = _random_waste(rng)
+        targets = {t: round(rng.random() * 0.6, 4) for t in TREATMENTS if rng.random() < 0.75}
+        costs = {w: rng.randint(0, 4) for w in WASTE_TYPES}
+        plain = solve_allocation(waste, targets, ELIG, TREATMENTS)
+        costed = solve_allocation(waste, targets, ELIG, TREATMENTS, costs=costs)
+        assert costed["feasible"] is plain["feasible"]
+        assert costed["shortfall"] == plain["shortfall"]
+        if costed["feasible"]:
+            assert allocation_is_valid(waste, targets, costed["allocation"], TREATMENTS)
+
+
 # --------------------------------------------------------------------------- #
 # The split: composting, digestion and recycling keep their own mixes
 # (proportional_allocation), and incineration burns what they leave
