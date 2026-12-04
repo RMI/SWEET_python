@@ -1644,7 +1644,7 @@ def run_advanced_dst_city_defaults(
 # --------------------------------------------------------------------------- #
 def _m3_to_tons_ch4(series: pd.Series) -> pd.Series:
     """m^3 of methane to tons, through the arithmetic the city's own total uses."""
-    return series.map(City.convert_methane_m3_to_ton_co2e) / 28
+    return series.map(City.convert_methane_m3_to_ton_co2e) / GWP100_CH4
 
 
 def _flare_series(landfill, index: pd.Index) -> pd.Series:
