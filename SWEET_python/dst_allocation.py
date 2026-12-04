@@ -132,7 +132,7 @@ class _MinCostMaxFlow:
 
 def solve_allocation(waste: dict, targets: dict, eligibility: dict = None,
                      treatments: tuple = NON_COMBUSTION,
-                     scale: int = SCALE) -> dict:
+                     scale: int = SCALE, costs: dict = None) -> dict:
     """
     Decide exactly whether the targets fit the waste, by max-flow.
 
@@ -141,6 +141,11 @@ def solve_allocation(waste: dict, targets: dict, eligibility: dict = None,
         targets: {treatment: fraction_of_total} desired per treatment.
         eligibility: {treatment: set(waste_types)} (defaults to DEFAULT_ELIGIBILITY).
         treatments: which treatments to allocate (default the 3 non-combustion).
+        costs: {waste_type: integer cost per unit} the split prefers to keep low.
+            None (the default) costs every type 0, so the split is any that fits.
+            The advanced DST's rerouting passes the number of pathways that can
+            take each type, so a pathway takes what only it can take first.
+            Costs never change whether the targets fit.
 
     Returns dict: {feasible, allocation {t: {w: fraction}}, flow, need, shortfall}.
     Guarantees, when feasible: sum_w alloc[t][w] == targets[t] (to ~1/scale) and
@@ -166,7 +171,7 @@ def solve_allocation(waste: dict, targets: dict, eligibility: dict = None,
     for i, t in enumerate(tlist):
         for j, w in enumerate(types):
             if w in eligibility.get(t, ()) and avail_i[w] > 0:
-                mc.add_edge(1 + i, 1 + T + j, avail_i[w], 0)
+                mc.add_edge(1 + i, 1 + T + j, avail_i[w], (costs or {}).get(w, 0))
     for j, w in enumerate(types):
         mc.add_edge(1 + T + j, SINK, avail_i[w], 0)
 

@@ -474,9 +474,10 @@ def _pathway_splits(
     recycling share, each split in proportion, can overrun the paper while the
     city still has plastic and glass that only recycling wants. In those years the
     split moves toward a routing that fits (``dst_allocation.solve_allocation``,
-    the city DST's solver) by the smallest step that takes every material back
-    within what the city generates. Recycling then leans on plastic, metal and
-    glass and leaves the paper to compost.
+    the max-flow test the city DST decides fit with, costing each material the
+    number of pathways that can take it) by the smallest step that takes every
+    material back within what the city generates. Recycling then leans on
+    plastic, metal and glass and leaves the paper to compost.
 
     The smallest step keeps the answer continuous: a request just past where the
     proportional split stops fitting gets a split just past proportional, not the
@@ -532,11 +533,21 @@ def _rerouted_split(
     every overrun material back to what the city generates is a closed form.
     """
     eligibility = {p: set(city.div_components[p]) for p in DIVERSION_PATHWAYS}
+    # Each material costs the number of pathways that can take it, so the routing
+    # sends a pathway to what only it can take before what the others need too:
+    # recycling to plastic, metal and glass before paper. With no costs the solver
+    # returns any routing that fits, and the blend below could step toward
+    # recycling more of the paper compost is short of.
+    contention = {
+        c: sum(1 for p in DIVERSION_PATHWAYS if c in eligibility[p])
+        for c in composition.index
+    }
     result = dst_allocation.solve_allocation(
         {c: float(composition[c]) for c in composition.index},
         targets,
         eligibility=eligibility,
         treatments=DIVERSION_PATHWAYS,
+        costs=contention,
     )
     # A request exactly at its bound fits with nothing to spare, and the solver's
     # grid can round that to a shortfall of a few 1e-9. Refusing it would refuse
