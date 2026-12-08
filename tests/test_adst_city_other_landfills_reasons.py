@@ -85,11 +85,11 @@ def test_shares_say_why_other_landfills_hold_each_year():
     share = _reasons(_request(*OPENS_AND_CLOSES))["other_landfills"]["baseline"]["share"]
 
     expected = {
-        1990: dict(named=0.2, before_opening=0.7, after_closing=0.0, unassigned=0.1),
-        2010: dict(named=0.9, before_opening=0.0, after_closing=0.0, unassigned=0.1),
+        1990: dict(named=0.2, before_opening=0.7, after_closing=0.0, unassigned=0.1, over_site_total=0.0),
+        2010: dict(named=0.9, before_opening=0.0, after_closing=0.0, unassigned=0.1, over_site_total=0.0),
         # Its close year is still an intake year.
-        2030: dict(named=0.9, before_opening=0.0, after_closing=0.0, unassigned=0.1),
-        2031: dict(named=0.2, before_opening=0.0, after_closing=0.7, unassigned=0.1),
+        2030: dict(named=0.9, before_opening=0.0, after_closing=0.0, unassigned=0.1, over_site_total=0.0),
+        2031: dict(named=0.2, before_opening=0.0, after_closing=0.7, unassigned=0.1, over_site_total=0.0),
     }
     for year, row in expected.items():
         assert share.loc[year].to_dict() == pytest.approx(row), year
@@ -150,10 +150,10 @@ def test_shares_over_one_scale_the_shut_sites_to_what_is_left():
         "other_landfills"
     ]["baseline"]["share"]
     assert share.loc[1990].to_dict() == pytest.approx(
-        dict(named=0.5, before_opening=0.5, after_closing=0.0, unassigned=0.0)
+        dict(named=0.5, before_opening=0.5, after_closing=0.0, unassigned=0.0, over_site_total=0.0)
     )
     assert share.loc[2010].to_dict() == pytest.approx(
-        dict(named=1.0, before_opening=0.0, after_closing=0.0, unassigned=0.0)
+        dict(named=1.0, before_opening=0.0, after_closing=0.0, unassigned=0.0, over_site_total=0.0)
     )
 
 

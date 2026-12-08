@@ -120,7 +120,8 @@ def test_both_variants_are_reported():
     assert sorted(mass_flow) == ["baseline", "scenario"]
     for variant in mass_flow.values():
         assert sorted(variant) == [
-            "diverted", "generated", "landfilled", "prevented", "sites", "sites_received",
+            "diverted", "generated", "landfilled", "prevented", "sites",
+            "sites_other", "sites_overflow", "sites_received",
         ]
 
 

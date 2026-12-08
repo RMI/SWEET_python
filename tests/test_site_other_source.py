@@ -11,8 +11,10 @@ So a spec may now carry ``accepted_waste_mass``: everything crossing that site's
 weighbridge in a year, **from every source**, city waste included. It is a gate
 total, not the outside share -- the outside share is what it exceeds the city's
 own allocation by, which is the model's subtraction to do rather than the user's.
-A figure at or below that allocation therefore means "no outside waste", not a
-smaller city stream. Two consequences, and this module exists to pin both:
+A figure at or below that allocation therefore means "no outside waste". (These
+requests have no other landfills; with them, a figure below the allocation also
+caps the city's stream, see ``test_site_takes_no_more_than_its_total``.) Two
+consequences, and this module exists to pin both:
 
 **The city's own emissions must not move.** A city is responsible for the waste
 it generates, wherever that waste goes. Other-source waste is somebody else's

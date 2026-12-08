@@ -10,19 +10,25 @@ gate total, not this city's share of it.
 
 So a site may state ``accepted_waste_mass``: everything crossing its weighbridge
 in a year, from every source. Whatever that exceeds the city's own allocation is
-modeled as a second stream at the same site.
+modeled as a second stream at the same site, or the part of it the caller says
+comes from elsewhere (``other_waste_mass``). A total *below* the city's
+allocation caps it: the site takes no more than its total, and the rest of the
+city's share goes to other landfills (``site_intake``).
 
 Two things then have to be true, and this module is arranged so that both are
 structural facts about the code rather than arithmetic that happens to come out
 right.
 
-**The city's emissions do not move.** A city is answerable for the waste it
-generates, wherever that waste ends up; a neighbour's waste is the neighbour's
-inventory. ``City.sum_landfill_emissions`` sums ``.emissions`` over every entry
-of ``parameters.landfills`` -- so the surplus landfills built here are never put
-in that list. Nothing about the city's total is recomputed, re-derived or
-carefully cancelled: it is the same expression over the same objects, and the
-test asserts frame equality rather than a tolerance.
+**Other cities' waste does not move the city's emissions.** A city is
+answerable for the waste it generates, wherever that waste ends up; a
+neighbour's waste is the neighbour's inventory. ``City.sum_landfill_emissions``
+sums ``.emissions`` over every entry of ``parameters.landfills`` -- so the
+surplus landfills built here are never put in that list. Nothing about the
+city's total is recomputed, re-derived or carefully cancelled: it is the same
+expression over the same objects, and the test asserts frame equality rather
+than a tolerance. (A cap does move the city's emissions, and should: the
+city's waste it turns away is buried at other landfills, which may be a
+different kind of site.)
 
 **A site's total is its streams, summed exactly.** Deposited mass enters the
 first-order-decay kernel once and multiplicatively (``model_v2``:
@@ -69,7 +75,7 @@ follows that convention rather than growing either ``landfill.py`` or the
 9,000-line ``city_params.py``.
 """
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import pandas as pd
 from pydantic import BaseModel, ConfigDict
@@ -80,8 +86,9 @@ from SWEET_python.landfill import Landfill
 
 __all__ = [
     "SiteEmissions",
+    "SiteIntake",
     "residual_composition",
-    "surplus_intake",
+    "site_intake",
     "surplus_masses",
     "adopt_city_params",
     "emission_frames",
@@ -145,24 +152,76 @@ def residual_composition(
     return shares.fillna(0.0)
 
 
-def surplus_intake(
-    accepted: pd.Series, city_intake: pd.Series
-) -> pd.Series:
-    """Tons per year reaching a site's gate from outside this baseline.
+class SiteIntake(NamedTuple):
+    """What one site takes in each year, and what it turns away, in tons.
 
-    Compared at the *gate*, before combustion and before the open/close window,
-    because that is where the stated total was measured: a site that burns its
-    intake still accepted all of it.
-
-    Floored at zero, which is the answer to a stated total *below* what the city
-    sends. That is a real condition -- a gate figure and an allocation are
-    measured by different people in different years -- and it is not a licence
-    to shrink the city's stream. The city's waste has to go somewhere, this
-    feature does not add anywhere else for it to go, and a city's emissions are
-    not reduced by a neighbour's paperwork. So the site simply has no outside
-    waste, and the caller is free to show the city's figure as the floor it is.
+    All three are measured at the *gate*, before combustion and before the
+    open/close window, because that is where a stated total is measured: a
+    site that burns its intake still accepted all of it.
     """
-    return (accepted - city_intake).clip(lower=0.0)
+
+    #: The city's waste the site takes.
+    city: pd.Series
+    #: Waste from outside this baseline: other cities, private haulers.
+    other: pd.Series
+    #: The city's allocation the site has no room for. The caller sends it to
+    #: other landfills.
+    overflow: pd.Series
+
+
+def site_intake(
+    allocated: pd.Series,
+    stated: pd.Series,
+    *,
+    can_overflow: bool,
+    stated_other: Optional[pd.Series] = None,
+) -> SiteIntake:
+    """Split a site's stated total into the city's waste and everyone else's.
+
+    ``allocated`` is what the city's shares send the site; ``stated`` is the
+    site's total, NaN in a year it states none. ``stated_other`` is the part of
+    that total from outside the city, where the caller states it, NaN (or
+    ``None`` throughout) where it doesn't.
+
+    **The site takes no more than its total.** The city's waste here is its
+    allocation, capped at the room the total leaves it. Whatever the city's
+    shares send beyond that is ``overflow``, which the caller routes to other
+    landfills: a site receives what it receives, and a share the user typed
+    doesn't make it bigger. Where the request has nowhere to route it
+    (``can_overflow`` is false, no other landfills), the site takes the city's
+    whole allocation, as it did before stated totals capped anything.
+
+    **Waste from elsewhere** (``other``) is ``stated_other`` where it is
+    stated, up to the total, and the city's room is what is left of the total.
+    Elsewhere it is whatever the total exceeds the allocation by, so the room
+    is the whole total; a total at or below the allocation is then none.
+
+    Each variant is read on its own: a total is what the site receives in that
+    variant. A caller whose plan changes the city's waste, and who wants other
+    cities to keep their baseline tonnage, states the plan's total moved by
+    that change and states those cities' tonnage as ``stated_other`` --
+    WasteMAP's advanced DST does (``siteGateTonsForYear``). Then a tonne the
+    city diverts is a tonne the site no longer receives rather than room a
+    neighbour fills, and a plan that sends a full site more of the city's
+    waste sends the rest on rather than pushing the neighbours' waste out.
+
+    A year with no stated total takes exactly the allocation and nothing else,
+    so a series stated for only some years caps only those.
+    """
+    has_total = stated.notna()
+    other = (stated - allocated).clip(lower=0.0).where(has_total, 0.0)
+    room = stated
+    if stated_other is not None:
+        held = has_total & stated_other.notna()
+        held_tons = stated_other.clip(lower=0.0).clip(upper=stated)
+        other = other.where(~held, held_tons)
+        room = stated.where(~held, stated - held_tons)
+    if can_overflow:
+        city = allocated.where(~has_total, allocated.clip(upper=room)).clip(lower=0.0)
+    else:
+        city = allocated.copy()
+    overflow = (allocated - city).clip(lower=0.0)
+    return SiteIntake(city=city, other=other, overflow=overflow)
 
 
 def surplus_masses(
