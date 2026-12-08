@@ -338,3 +338,26 @@ def test_other_landfills_take_no_other_waste():
                 "other_landfills": body,
             }
         )
+
+
+@pytest.mark.parametrize(
+    "site",
+    [
+        _site({**_constant(30_000.0), 2030: -1.0}),
+        _site(_constant(30_000.0), {**_constant(30_000.0), 2030: -1.0}),
+        _site(_constant(30_000.0), other={**_constant(1_000.0), 2030: -1.0}),
+        _site({**_constant(30_000.0), 2030: float("inf")}),
+    ],
+    ids=["total", "plan's total", "other waste", "infinite total"],
+)
+def test_a_negative_or_infinite_tonnage_is_refused(site):
+    # A negative total would leave the city no room and send its whole share
+    # on to other landfills: a site the caller did not describe.
+    with pytest.raises(ValidationError, match="for 2030 is .*; it must be 0 or more"):
+        _request([site], [1.0])
+
+
+def test_a_null_year_and_a_zero_total_are_allowed():
+    site = _site({**_constant(30_000.0), 2030: None, 2031: 0.0})
+    flow = _flow(_run(_request([site], [1.0])))
+    assert flow["sites_received"][0].loc[2031] == 0.0

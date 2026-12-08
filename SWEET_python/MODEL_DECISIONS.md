@@ -426,7 +426,7 @@ A site with a stated total takes no more of the city's waste than the total leav
   - `adst-city`: per year and per variant, where a total is stated and the request has other landfills. Other cities' waste is what the total exceeds the city's share by, or `other_waste_mass` where stated, and the city takes the room left.
 - **Confidence:** medium
 - **Better:** Send the city's excess to its other named sites with room, before other landfills.
-- **Code:** `SWEET_python/advanced_dst_city.py` (3 places)
+- **Code:** `SWEET_python/advanced_dst_city.py` (4 places)
 - **Reviewed:** 2026-12-08
 
 ## Diversion

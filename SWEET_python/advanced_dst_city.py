@@ -209,7 +209,10 @@ class CityLandfillSpec(BaseModel):
             "total, and the city's waste only up to the room left; the rest of "
             "the city's share goes to ``other_landfills``. So a plan that sends "
             "a full site more of the city's waste sends the rest on, rather "
-            "than pushing the neighbours' waste out. A null year, or a year "
+            "than pushing the neighbours' waste out. The total is then a "
+            "ceiling, not a figure to fill: where the city sends less than the "
+            "room left, the site receives less than its total, and nothing "
+            "makes up the difference. A null year, or a year "
             "with no total, falls back to the default. A year missing from the "
             "map takes the latest earlier year's entry (the first entry, before "
             "any). Needs ``accepted_waste_mass``."
@@ -223,6 +226,29 @@ class CityLandfillSpec(BaseModel):
                 "other_waste_mass is part of accepted_waste_mass, so it needs "
                 "one."
             )
+        return self
+
+    # decision: adst-site-takes-no-more-than-its-total
+    @model_validator(mode="after")
+    def _site_tonnages_are_tonnages(self) -> "CityLandfillSpec":
+        """Refuse a negative or non-finite site total, or part of one.
+
+        A total caps the site, so a negative one would leave the city no room
+        and send its whole share on to ``other_landfills``: a result for a site
+        the caller did not describe. Refused rather than clipped, as a typed
+        rate is (``_override_series``).
+        """
+        for field in ("accepted_waste_mass", "other_waste_mass"):
+            stated = getattr(self, field)
+            if stated is None:
+                continue
+            for variant in ("baseline", "scenario"):
+                for year, tons in sorted((stated[variant] or {}).items()):
+                    if tons is not None and not (np.isfinite(tons) and tons >= 0):
+                        raise ValueError(
+                            f"{variant}: {field} for {year} is {tons:g}; it "
+                            "must be 0 or more."
+                        )
         return self
 
 
