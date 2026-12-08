@@ -568,13 +568,37 @@ def _site_intake_series(report_years, report_tonnes, years, growth_factor, fallb
     return series
 
 
-def _city_growth(iso3, anchor_year, population, city_historic, city_future):
+def _un_city_series(iso3, anchor_year, city_points):
+    """The city's own UN population by year, its ends moved by its country's, or None.
+
+    ``city_points`` ({year: people}, a mapping or its JSON text) is the UN's population
+    for this city, which the caller has matched to it. Between the UN's years the city
+    grows from one figure to the next; before its first year or after its last it moves
+    with its country's population (population.city_population_series), as a Climate
+    TRACE site near a city does. None without a usable figure, a country series or an
+    anchor year: the caller then grows the city as before.
+    """
+    if anchor_year is None or pd.isna(anchor_year):
+        return None
+    return city_population_series(
+        parse_city_population(city_points), country_population_series(iso3)
+    )
+
+
+def _city_growth(iso3, anchor_year, population, city_historic, city_future, city_points=None):
     """How a city's waste grows: ``(population_series, growth_rate_historic, growth_rate_future)``.
 
-    A UN-listed city with plausible rates keeps its own two rates, compounded as before,
-    because a big city outgrows its country. Every other city grows with its country's
-    population year by year (_country_growth).
+    A city handed its own UN population by year (``city_points``) grows along it,
+    whatever its size (_un_city_series). Otherwise a UN-listed city with plausible rates
+    keeps its own two rates, compounded as before, because a big city outgrows its
+    country, and every other city grows with its country's population year by year
+    (_country_growth). With a series, the two rates are its averages around
+    ``anchor_year``, the one-number form a person reads.
     """
+    # decision: population-growth
+    un_city = _un_city_series(iso3, anchor_year, city_points)
+    if un_city is not None:
+        return (un_city, *average_growth_rates(un_city, anchor_year))
     low, high = PLAUSIBLE_CITY_GROWTH
     listed = (
         population is not None
@@ -603,23 +627,6 @@ FALLBACK_GROWTH_RATE_FUTURE = (5_300_000_000 / 4_300_000_000) ** (1 / (2035 - 20
 CUSTOM_LOCATION_POPULATION_YEAR = 2022
 
 
-def _log_linear(points, years):
-    """``points`` ({year: people}) at each of ``years``, growing at a constant rate between
-    neighbouring points and at the nearest pair's rate beyond the first or last."""
-    known = pd.Series(points, dtype=float).dropna()
-    known = known[known > 0].sort_index()
-    if len(known) < 2:
-        raise ValueError("A city's UN points need at least two years with a population.")
-    x = known.index.to_numpy(dtype=float)
-    y = np.log(known.to_numpy())
-    years = np.asarray(years, dtype=float)
-    out = np.interp(years, x, y)
-    before, after = years < x[0], years > x[-1]
-    out[before] = y[0] + (years[before] - x[0]) * (y[1] - y[0]) / (x[1] - x[0])
-    out[after] = y[-1] + (years[after] - x[-1]) * (y[-1] - y[-2]) / (x[-1] - x[-2])
-    return np.exp(out)
-
-
 def city_population_trajectory(
     iso3, population_year, population, city_historic, city_future, city_points=None
 ):
@@ -627,29 +634,29 @@ def city_population_trajectory(
 
     Returns ``(trajectory, source)``: people by year, MODEL_START_YEAR to
     MODEL_END_YEAR, passing through ``population`` in ``population_year``. The shape is
-    the one SWEET grows the city's waste by (_city_growth): a UN-listed city's own two
-    rates, compounded either side of its population year (UN_CITY_RATES), or its
-    country's UN population year by year (COUNTRY_CURVE). So the trajectory, handed back
-    to SWEET as ``population_series``, grows the waste as SWEET would have. The rates
-    are a ratio, not a percent: 1.02 for 2% a year.
+    the one SWEET grows the city's waste by (_city_growth): the city's own UN population
+    by year when ``city_points`` gives it (UN_CITY_TRAJECTORY), else a UN-listed city's
+    own two rates, compounded either side of its population year (UN_CITY_RATES), else
+    its country's UN population year by year (COUNTRY_CURVE). So the trajectory, handed
+    back to SWEET as ``population_series``, grows the waste as SWEET would have. The
+    rates are a ratio, not a percent: 1.02 for 2% a year.
 
-    ``city_points`` ({year: people}, the UN's own points for this city) replaces that
-    shape (UN_CITY_TRAJECTORY): constant growth between neighbouring points, the nearest
-    pair's beyond them. It is where full UN city trajectories come in, so no default
-    uses it. Pass only a city's own points: below 300,000 people the cities table's UN
-    figures are the nearest listed city's (UN_LISTED_CITY_MIN_POPULATION).
+    Pass ``city_points`` the same figures the city's ``load_andre_params`` row carried
+    (``city_population_by_year``), and only a city's own: the cities table's UN growth
+    columns are the nearest listed city's below 300,000 people
+    (UN_LISTED_CITY_MIN_POPULATION).
     """
     years = np.arange(MODEL_START_YEAR, MODEL_END_YEAR + 1)
-    if city_points is not None:
-        shape = _log_linear(city_points, np.append(years, population_year))
-        factors = shape[:-1] / shape[-1]
+    series, historic, future = _city_growth(
+        iso3, population_year, population, city_historic, city_future, city_points
+    )
+    factors = growth_factors_for_years(years, population_year, historic, future, series)
+    if series is None:
+        source = UN_CITY_RATES
+    elif _un_city_series(iso3, population_year, city_points) is not None:
         source = UN_CITY_TRAJECTORY
     else:
-        series, historic, future = _city_growth(
-            iso3, population_year, population, city_historic, city_future
-        )
-        factors = growth_factors_for_years(years, population_year, historic, future, series)
-        source = COUNTRY_CURVE if series is not None else UN_CITY_RATES
+        source = COUNTRY_CURVE
     return pd.Series(population * factors, index=years, dtype=float), source
 
 
@@ -1819,13 +1826,21 @@ class City:
                 population = 200000
                 year_of_data_pop = 2014
 
-            # A big city keeps its own UN city rates; any other grows with its
-            # country's population, year by year (_city_growth).
+            # A row that carries the city's own UN population by year
+            # (`city_population_by_year`, as a Climate TRACE site row does) grows the
+            # city along it. Otherwise a big city keeps its own UN city rates and any
+            # other grows with its country's population, year by year (_city_growth).
+            city_points = row.get("city_population_by_year")
             city_growth_historic = row["historic_growth_rate"]
             city_growth_future = row["future_growth_rate"]
             population_series, growth_rate_historic, growth_rate_future = _city_growth(
-                iso3, year_of_data_pop, population, city_growth_historic, city_growth_future
+                iso3, year_of_data_pop, population, city_growth_historic, city_growth_future,
+                city_points,
             )
+            if _un_city_series(iso3, year_of_data_pop, city_points) is not None:
+                # The city's own rates become its UN series' averages, so a caller that
+                # publishes "the city's own rates" publishes the growth it got.
+                city_growth_historic, city_growth_future = growth_rate_historic, growth_rate_future
 
             self.latitude = float(row['latitude'])
             self.longitude = float(row['longitude'])
