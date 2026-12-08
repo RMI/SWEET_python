@@ -95,6 +95,7 @@ Where the code applies a decision, a one-line comment names it:
 | [`site-tool-prefill-defaults`](#site-tool-prefill-defaults) | Inputs | fixed value | low |
 | [`multi-city-site-split`](#multi-city-site-split) | Inputs | fallback | medium |
 | [`site-year-no-sender`](#site-year-no-sender) | Inputs | fallback | low |
+| [`adst-site-takes-no-more-than-its-total`](#adst-site-takes-no-more-than-its-total) | Inputs | method choice | medium |
 | [`combustion-reject`](#combustion-reject) | Diversion | fixed value | medium |
 | [`other-treatment-shares-landfilled`](#other-treatment-shares-landfilled) | Diversion | simplification | low |
 | [`diversion-defaults`](#diversion-defaults) | Diversion | fallback | low |
@@ -414,6 +415,19 @@ A year a shared site takes waste but no linked city reported sending it any is s
 - **Better:** Reconcile the site's intake with its links: SINIR records no intake at shared sites in those years.
 - **Code:** `SWEET_python/city_params.py`
 - **Reviewed:** 2026-10-27
+
+### `adst-site-takes-no-more-than-its-total`
+
+A site with a stated total takes no more of the city's waste than the total leaves room for; the rest of the city's share goes to other landfills.
+
+- **Kind:** method choice
+- **Why:** A site's total is measured at its gate. A share the user typed can't make the site take more, and burying more there contradicts the total.
+- **Paths:**
+  - `adst-city`: per year, only where a total is stated and the request has other landfills. Other cities keep the baseline's tonnage, so a plan's diversion lowers the site's intake.
+- **Confidence:** medium
+- **Better:** Send the city's excess to its other named sites with room, before other landfills.
+- **Code:** `SWEET_python/advanced_dst_city.py` (2 places)
+- **Reviewed:** 2026-12-08
 
 ## Diversion
 

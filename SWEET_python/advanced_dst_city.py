@@ -163,26 +163,38 @@ class CityLandfillSpec(BaseModel):
             "for a depositing site."
         ),
     )
-    accepted_waste_mass: Optional[Variant[YearlyFloat]] = Field(
+    # decision: adst-site-takes-no-more-than-its-total
+    accepted_waste_mass: Optional[Variant[YearlyOptionalFloat]] = Field(
         None,
         description=(
             "Total waste crossing this site's weighbridge each year, in tons, "
             "from every source -- a fact measured at the gate rather than a "
             "share of anything. Omit (the default) and the site receives "
-            "exactly the city's allocation, which is the existing behaviour.\n\n"
+            "exactly the city's allocation. A year whose value is null states "
+            "no total: that year the site receives the city's allocation and "
+            "nothing else. A year missing from the map takes the latest earlier "
+            "year's entry (the first entry, before any).\n\n"
             "This does not replace ``landfill_split_timeline``, which still "
-            "divides the city's own landfilled waste across the city's sites "
-            "and must still sum to ~1 per year. Whatever this figure exceeds "
-            "the city's allocation is modeled as a second stream arriving from "
-            "outside the baseline: it carries the city's post-diversion "
-            "residual composition, and is combusted and windowed on exactly the "
-            "same terms as the city's stream, because it is the same hole in "
-            "the ground.\n\n"
-            "It never changes the city's own emissions -- a city answers for "
-            "the waste it generates, wherever that waste goes. A figure *below* "
-            "the city's allocation is read as 'no waste from outside', not as a "
-            "reduction of the city's; see ``site_inflow.surplus_intake``. Ask "
-            "for the split with ``with_site_emissions=True``."
+            "divides the city's own landfilled waste across the city's sites. "
+            "Whatever this figure exceeds the city's allocation is modeled as a "
+            "second stream arriving from outside the baseline: it carries the "
+            "city's post-diversion residual composition, and is combusted and "
+            "windowed on exactly the same terms as the city's stream, because "
+            "it is the same hole in the ground. That stream never changes the "
+            "city's own emissions -- a city answers for the waste it generates, "
+            "wherever that waste goes.\n\n"
+            "The site takes no more than this figure. Where the city's shares "
+            "send it more, the rest goes to ``other_landfills``, which then "
+            "carry it in the city's emissions. Without ``other_landfills`` "
+            "there is nowhere else for it, and the site takes the city's whole "
+            "allocation.\n\n"
+            "The scenario half states the site's total under the plan, before "
+            "the plan's change to this city's waste. Other cities keep the "
+            "tonnage the baseline gives them (its total less the city's "
+            "allocation), so a city that diverts sends the site less and no "
+            "neighbour fills the room. See ``site_inflow.site_intake``. Ask "
+            "for the split with ``with_site_emissions=True``, and for each "
+            "site's tonnage with ``with_mass_flow=True``."
         ),
     )
 
@@ -373,6 +385,8 @@ def _mass_flow(
     net: pd.DataFrame,
     site_masses: List[pd.DataFrame],
     site_received: List[pd.DataFrame],
+    site_other: Optional[List[Optional[pd.Series]]] = None,
+    site_overflow: Optional[List[Optional[pd.Series]]] = None,
 ) -> dict:
     """Where one variant's tonnage went, per year.
 
@@ -408,6 +422,14 @@ def _mass_flow(
     landfill open at all: that city's post-diversion waste has nowhere to go,
     and the gap is reported rather than hidden — ``landfilled`` is what the city
     disposed of, ``sites_received`` is what arrived somewhere.
+
+    Two more per-site totals describe a site that states a total
+    (``accepted_waste_mass``), both measured at the gate and zero for every
+    other site. ``sites_other`` is the waste arriving from outside the
+    baseline, so a site's total intake is ``sites_received + sites_other``.
+    ``sites_overflow`` is what the city's shares sent the site beyond its
+    total: already counted in other landfills' ``sites_received``, so a
+    site's share as the user stated it is ``sites_received + sites_overflow``.
     """
     def shaped(frame: pd.DataFrame) -> pd.DataFrame:
         """All ten components, in one order, zero-filled.
@@ -427,6 +449,16 @@ def _mass_flow(
         if frame.to_numpy().any():
             diverted[pathway] = frame
 
+    def per_site(series: Optional[List[Optional[pd.Series]]]) -> List[pd.Series]:
+        """One total per site, zero where a site has none."""
+        zero = pd.Series(0.0, index=net.index)
+        entries = list(series or [])
+        entries += [None] * (len(site_received) - len(entries))
+        return [
+            zero.copy() if entry is None else entry.reindex(net.index, fill_value=0.0)
+            for entry in entries
+        ]
+
     return {
         "generated": shaped(generated),
         "prevented": shaped(generated.sub(wgen, fill_value=0.0)),
@@ -434,6 +466,8 @@ def _mass_flow(
         "landfilled": shaped(net),
         "sites": [frame.sum(axis=1) for frame in site_masses],
         "sites_received": [frame.sum(axis=1) for frame in site_received],
+        "sites_other": per_site(site_other),
+        "sites_overflow": per_site(site_overflow),
     }
 
 
@@ -880,9 +914,10 @@ def _validate_share_range(checked: pd.DataFrame, label: str) -> None:
 
 
 #: Why other landfills hold part of a year's waste: a listed landfill's share in
-#: a year before it opens, its share in a year after it closes, and whatever the
-#: listed shares leave of the whole.
-OTHER_LANDFILLS_REASONS = ("before_opening", "after_closing", "unassigned")
+#: a year before it opens, its share in a year after it closes, whatever the
+#: listed shares leave of the whole, and what a listed landfill's share sends it
+#: beyond its stated total (``_cap_at_stated_totals``).
+OTHER_LANDFILLS_REASONS = ("before_opening", "after_closing", "unassigned", "over_site_total")
 
 
 class _OtherLandfillsSplit(NamedTuple):
@@ -999,6 +1034,9 @@ def _leftover_reasons(
         index=split.index,
     )
     total = reasons.sum(axis=1)
+    # Known only once the run has the city's tonnage; `_cap_at_stated_totals`
+    # fills it in.
+    reasons["over_site_total"] = 0.0
     scale = (leftover / total.where(total > 0)).fillna(0.0)
     return reasons.mul(scale, axis=0)
 
@@ -1750,6 +1788,131 @@ def _committed_emissions(parameters: CityParameters, before_year: int) -> pd.Dat
     return pd.DataFrame({"total": total})
 
 
+class _CappedSplits(NamedTuple):
+    """Each variant's shares once every stated total has capped its site."""
+
+    baseline: pd.DataFrame
+    scenario: pd.DataFrame
+    #: One entry per landfill, ``None`` where it states no total.
+    baseline_intakes: List[Optional[site_inflow.SiteIntake]]
+    scenario_intakes: List[Optional[site_inflow.SiteIntake]]
+    #: Per variant, the share of each year's landfilled waste that left a
+    #: listed landfill for other landfills because it was over its total.
+    over_site_total: Dict[str, pd.Series]
+
+
+# decision: adst-site-takes-no-more-than-its-total
+def _cap_at_stated_totals(
+    request: AdvancedDSTCityRequest,
+    years: pd.Index,
+    implement_year: int,
+    net_masses: Dict[str, pd.DataFrame],
+    baseline_split: pd.DataFrame,
+    scenario_split: pd.DataFrame,
+    baseline_accepting: pd.DataFrame,
+    overflow_to: Optional[int],
+) -> _CappedSplits:
+    """The shares the model runs once each site takes no more than its total.
+
+    A site that states ``accepted_waste_mass`` has its share cut, year by year,
+    to what its total has room for (``site_inflow.site_intake``), and other
+    landfills, the landfill at ``overflow_to``, take the difference. Done on the
+    shares rather than on the masses so that everything built from them -- each
+    site's deposits, what it receives, the mass flow, the reasons other
+    landfills hold their waste -- tells one story. A share is a fraction of the
+    same residual for every site, so scaling it scales that site's tonnage
+    exactly.
+
+    In the baseline the total is stated against the city's own allocation. In
+    the scenario, against the baseline's allocation wherever the baseline
+    states a total and the site is open, so other cities keep their baseline
+    tonnage; elsewhere (a total only the plan states, a year the plan opens the
+    site) against the scenario's own.
+
+    ``overflow_to`` is ``None`` when the request has no other landfills: the
+    shares are then left alone, and only other cities' waste is worked out.
+    """
+    splits = {"baseline": baseline_split.copy(), "scenario": scenario_split.copy()}
+    residual = {
+        variant: net_masses[variant].sum(axis=1).reindex(years, fill_value=0.0)
+        for variant in splits
+    }
+    intakes: Dict[str, List[Optional[site_inflow.SiteIntake]]] = {
+        "baseline": [],
+        "scenario": [],
+    }
+    over = {variant: pd.Series(0.0, index=years) for variant in splits}
+    for index, spec in enumerate(request.landfills):
+        if spec.accepted_waste_mass is None:
+            for variant in intakes:
+                intakes[variant].append(None)
+            continue
+        stated_base, stated_scen = common.optional_variant_series(
+            spec.accepted_waste_mass, years, implement_year
+        )
+        allocated_base = residual["baseline"] * baseline_split[index]
+        allocated_scen = residual["scenario"] * scenario_split[index]
+        held = stated_base.notna() & baseline_accepting[index]
+        for variant, allocated, stated, reference in (
+            ("baseline", allocated_base, stated_base, allocated_base),
+            ("scenario", allocated_scen, stated_scen, allocated_base.where(held, allocated_scen)),
+        ):
+            intake = site_inflow.site_intake(
+                allocated, stated, reference, can_overflow=overflow_to is not None
+            )
+            intakes[variant].append(intake)
+            if overflow_to is None or not intake.overflow.to_numpy().any():
+                continue
+            kept = (intake.city / allocated.where(allocated > 0)).fillna(1.0)
+            share = splits[variant][index]
+            moved = share * (1.0 - kept)
+            splits[variant][index] = share - moved
+            splits[variant][overflow_to] = splits[variant][overflow_to] + moved
+            over[variant] = over[variant] + moved
+
+    # The scenario is the baseline before changes take effect, as every other
+    # per-site series is.
+    before = slice(None, implement_year - 1)
+    splits["scenario"].loc[before, :] = splits["baseline"].loc[before, :]
+    over["scenario"].loc[before] = over["baseline"].loc[before]
+    for position, (base, scen) in enumerate(zip(intakes["baseline"], intakes["scenario"])):
+        if base is None:
+            continue
+        spliced = {}
+        for field in site_inflow.SiteIntake._fields:
+            series = getattr(scen, field).copy()
+            series.loc[before] = getattr(base, field).loc[before]
+            spliced[field] = series
+        intakes["scenario"][position] = site_inflow.SiteIntake(**spliced)
+
+    return _CappedSplits(
+        baseline=splits["baseline"],
+        scenario=splits["scenario"],
+        baseline_intakes=intakes["baseline"],
+        scenario_intakes=intakes["scenario"],
+        over_site_total=over,
+    )
+
+
+def _with_over_site_total(
+    split: _OtherLandfillsSplit, capped: pd.DataFrame, over: pd.Series
+) -> _OtherLandfillsSplit:
+    """``split`` once stated totals have sent other landfills more.
+
+    ``capped`` is the shares the run used, other landfills last.
+    """
+    over = over.reindex(split.leftover.index, fill_value=0.0)
+    listed = capped.iloc[:, :-1].reindex(split.listed.index, fill_value=0.0)
+    listed.columns = split.listed.columns
+    reasons = split.reasons.copy()
+    reasons["over_site_total"] = over
+    return _OtherLandfillsSplit(
+        listed=listed,
+        leftover=split.leftover + over,
+        reasons=reasons,
+    )
+
+
 def _other_landfills_by_reason(
     landfill, split: _OtherLandfillsSplit
 ) -> Dict[str, pd.DataFrame]:
@@ -1868,6 +2031,7 @@ def run_advanced_dst_city(
         if with_other_landfills_reasons and request.other_landfills is not None
         else None
     )
+    had_other_landfills = request.other_landfills is not None
     request = _with_other_landfills(request)
     implement_year = int(request.implement_year)
 
@@ -2026,6 +2190,25 @@ def run_advanced_dst_city(
     baseline_split = _renormalize_over_open(baseline_split, baseline_accepting)
     scenario_split = _renormalize_over_open(scenario_split, scenario_accepting)
 
+    # --- A site takes no more than its stated total ---
+    # Other landfills, when the request has them, are the last landfill, and
+    # take what a capped site's share sends it beyond its total.
+    capped = _cap_at_stated_totals(
+        request, years, implement_year, net_masses,
+        baseline_split, scenario_split, baseline_accepting,
+        overflow_to=n_landfills - 1 if had_other_landfills else None,
+    )
+    baseline_split, scenario_split = capped.baseline, capped.scenario
+    if shares is not None:
+        shares = {
+            variant: _with_over_site_total(
+                shares[variant],
+                getattr(capped, variant),
+                capped.over_site_total[variant],
+            )
+            for variant in shares
+        }
+
     # --- Build a landfill (baseline + scenario) per spec ---
     baseline_landfills: List = []
     scenario_landfills: List = []
@@ -2036,6 +2219,12 @@ def run_advanced_dst_city(
     # reject. Reported in the mass flow; the emissions read the deposits.
     baseline_received: List[pd.DataFrame] = []
     scenario_received: List[pd.DataFrame] = []
+    # What arrives from outside the baseline, and what the city's shares send
+    # a site beyond its total: reported, per site, `None` where there is none.
+    baseline_other: List[Optional[pd.Series]] = []
+    scenario_other: List[Optional[pd.Series]] = []
+    baseline_overflow: List[Optional[pd.Series]] = []
+    scenario_overflow: List[Optional[pd.Series]] = []
     baseline_ox: List[pd.Series] = []
     scenario_ox: List[pd.Series] = []
     # One entry per site, `None` where the site takes only the city's waste.
@@ -2098,18 +2287,15 @@ def run_advanced_dst_city(
         # What the city sends here, at the gate -- read before the combustion
         # and window lines below, because a stated gate total is measured at the
         # weighbridge and a site that burns its intake still accepted all of it.
+        intake_base = capped.baseline_intakes[index]
+        intake_scen = capped.scenario_intakes[index]
         surplus_base_masses = surplus_scen_masses = None
-        if spec.accepted_waste_mass is not None:
-            accepted_base, accepted_scen = common.variant_series(
-                spec.accepted_waste_mass, years, implement_year, default=0.0
-            )
+        if intake_base is not None:
             surplus_base_masses = site_inflow.surplus_masses(
-                site_inflow.surplus_intake(accepted_base, mass_base.sum(axis=1)),
-                residual_mix["baseline"],
+                intake_base.other, residual_mix["baseline"]
             )
             surplus_scen_masses = site_inflow.surplus_masses(
-                site_inflow.surplus_intake(accepted_scen, mass_scen.sum(axis=1)),
-                residual_mix["scenario"],
+                intake_scen.other, residual_mix["scenario"]
             )
 
         windows = ((b_open, b_close), (s_open, s_close), implement_year)
@@ -2120,6 +2306,19 @@ def run_advanced_dst_city(
             received_base, received_scen = _windowed_pair(mass_base, mass_scen, *windows)
             baseline_received.append(received_base)
             scenario_received.append(received_scen)
+            if surplus_base_masses is not None:
+                other_base, other_scen = _windowed_pair(
+                    surplus_base_masses, surplus_scen_masses, *windows
+                )
+                baseline_other.append(other_base.sum(axis=1))
+                scenario_other.append(other_scen.sum(axis=1))
+                baseline_overflow.append(intake_base.overflow)
+                scenario_overflow.append(intake_scen.overflow)
+            else:
+                baseline_other.append(None)
+                scenario_other.append(None)
+                baseline_overflow.append(None)
+                scenario_overflow.append(None)
 
         # A combusting facility burns its intake and deposits only what does not
         # burn: its metal and glass, and the reject of the rest (none, at the
@@ -2293,10 +2492,12 @@ def run_advanced_dst_city(
             "baseline": _mass_flow(
                 generated_baseline, wgen_baseline, divs_baseline,
                 net_masses["baseline"], baseline_masses, baseline_received,
+                baseline_other, baseline_overflow,
             ),
             "scenario": _mass_flow(
                 generated_scenario, wgen_scenario, divs_scenario,
                 net_masses["scenario"], scenario_masses, scenario_received,
+                scenario_other, scenario_overflow,
             ),
         }
     return result
