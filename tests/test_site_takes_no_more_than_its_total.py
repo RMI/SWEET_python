@@ -9,13 +9,16 @@ waste somewhere else should.
 
 Pinned here: the cap and where its excess goes, that a year stating no total
 caps nothing, that a request without other landfills keeps the old behaviour,
-and that each variant reads its own total, so a plan that diverts empties room
-at a full site only after its excess is gone.
+that each variant reads its own total, so a plan that diverts empties room
+at a full site only after its excess is gone, and that waste a caller states
+comes from elsewhere keeps its place when a plan sends the site more.
 """
 
 import numpy as np
 import pandas as pd
 import pytest
+
+from pydantic import ValidationError
 
 from SWEET_python.advanced_dst_city import (
     AdvancedDSTCityRequest,
@@ -37,7 +40,7 @@ def _constant(value):
     return {y: value for y in YEARS}
 
 
-def _site(accepted=None, accepted_scenario=None, *, dates=ALWAYS_OPEN):
+def _site(accepted=None, accepted_scenario=None, *, dates=ALWAYS_OPEN, other=None):
     spec = dict(
         landfill_type={"baseline": LANDFILL, "scenario": LANDFILL},
         landfill_open_close={"baseline": list(dates), "scenario": list(dates)},
@@ -48,6 +51,8 @@ def _site(accepted=None, accepted_scenario=None, *, dates=ALWAYS_OPEN):
             "baseline": accepted,
             "scenario": accepted_scenario if accepted_scenario is not None else accepted,
         }
+    if other is not None:
+        spec["other_waste_mass"] = {"baseline": other, "scenario": other}
     return spec
 
 
@@ -233,4 +238,103 @@ def test_other_landfills_say_the_excess_is_over_a_site_total():
         by_reason = result["other_landfills"][variant]["emissions"]
         np.testing.assert_allclose(
             by_reason.sum(axis=1).reindex(own.index), own, rtol=1e-9, atol=1e-9
+        )
+
+
+def _raised(request):
+    """``request`` once a plan raises the city's waste by a quarter."""
+    request.waste_mass.scenario = {
+        y: (GENERATED * 1.25 if y >= IMPLEMENT_YEAR else GENERATED) for y in YEARS
+    }
+    return request
+
+
+def test_stated_other_waste_keeps_its_place_when_the_plan_sends_more():
+    """150,000 t at a site, 50,000 t of it from other cities, held there.
+
+    The city's 100,000 t fills the rest. A plan sending 125,000 t finds room
+    for 100,000 t: the other 25,000 t go on, and the neighbours keep theirs.
+    Unstated, the city's extra would take 25,000 t of the neighbours' room.
+    """
+    held = _flow(
+        _run(_raised(_request([_site(_constant(150_000.0), other=_constant(50_000.0))], [1.0]))),
+        "scenario",
+    )
+    after = slice(IMPLEMENT_YEAR, None)
+    np.testing.assert_allclose(held["sites_other"][0].loc[after], 50_000.0, rtol=1e-12)
+    np.testing.assert_allclose(held["sites_received"][0].loc[after], 100_000.0, rtol=1e-12)
+    np.testing.assert_allclose(held["sites_overflow"][0].loc[after], 25_000.0, rtol=1e-9)
+
+    unstated = _flow(_run(_raised(_request([_site(_constant(150_000.0))], [1.0]))), "scenario")
+    np.testing.assert_allclose(unstated["sites_other"][0].loc[after], 25_000.0, rtol=1e-9)
+    np.testing.assert_allclose(unstated["sites_received"][0].loc[after], 125_000.0, rtol=1e-12)
+
+
+def test_stated_other_waste_changes_nothing_where_it_is_the_difference():
+    """Stating what the total exceeds the allocation by is the same run."""
+    stated = _run(
+        _request([_site(_constant(150_000.0), other=_constant(50_000.0))], [1.0]),
+        with_site_emissions=True,
+    )
+    unstated = _run(_request([_site(_constant(150_000.0))], [1.0]), with_site_emissions=True)
+    for variant in ("baseline", "scenario"):
+        pd.testing.assert_frame_equal(stated[variant], unstated[variant])
+        pd.testing.assert_frame_equal(
+            stated["site_emissions"][variant][0].other,
+            unstated["site_emissions"][variant][0].other,
+        )
+
+
+def test_a_plan_that_diverts_keeps_stated_other_waste():
+    """As WasteMAP sends it: the total moved by the plan, other cities held."""
+    moved = {y: (130_000.0 if y >= IMPLEMENT_YEAR else 150_000.0) for y in YEARS}
+    scenario = _flow(
+        _run(
+            _request(
+                [_site(_constant(150_000.0), moved, other=_constant(50_000.0))],
+                [1.0],
+                scenario_compost=0.2,
+            )
+        ),
+        "scenario",
+    )
+    after = slice(IMPLEMENT_YEAR, None)
+    np.testing.assert_allclose(scenario["sites_other"][0].loc[after], 50_000.0, rtol=1e-12)
+    np.testing.assert_allclose(scenario["sites_overflow"][0], 0.0, atol=1e-9)
+    np.testing.assert_allclose(
+        scenario["sites_received"][0].loc[after], _landfilled(scenario).loc[after], rtol=1e-12
+    )
+
+
+def test_a_null_year_of_other_waste_falls_back_to_the_difference():
+    other = {y: (50_000.0 if y < IMPLEMENT_YEAR else None) for y in YEARS}
+    scenario = _flow(
+        _run(_raised(_request([_site(_constant(150_000.0), other=other)], [1.0]))), "scenario"
+    )
+    assert scenario["sites_other"][0].loc[IMPLEMENT_YEAR] == pytest.approx(25_000.0)
+    assert scenario["sites_overflow"][0].loc[IMPLEMENT_YEAR] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_other_waste_above_the_total_leaves_the_city_no_room():
+    flow = _flow(
+        _run(_request([_site(_constant(150_000.0), other=_constant(200_000.0))], [1.0]))
+    )
+    np.testing.assert_allclose(flow["sites_other"][0], 150_000.0, rtol=1e-12)
+    np.testing.assert_allclose(flow["sites_received"][0], 0.0, atol=1e-9)
+    np.testing.assert_allclose(flow["sites_overflow"][0], _landfilled(flow), rtol=1e-12)
+
+
+def test_other_waste_needs_a_total():
+    with pytest.raises(ValidationError, match="other_waste_mass is part of accepted_waste_mass"):
+        _request([_site(other=_constant(50_000.0))], [1.0])
+
+
+def test_other_landfills_take_no_other_waste():
+    body = dict(OTHER, other_waste_mass={"baseline": _constant(1.0), "scenario": _constant(1.0)})
+    with pytest.raises(ValidationError, match="other_landfills take no other_waste_mass"):
+        AdvancedDSTCityRequest(
+            **{
+                **_request([_site()], [1.0], other=False).model_dump(),
+                "other_landfills": body,
+            }
         )

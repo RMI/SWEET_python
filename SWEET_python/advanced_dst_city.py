@@ -191,12 +191,39 @@ class CityLandfillSpec(BaseModel):
             "Each half is what the site receives in that variant. A caller "
             "whose plan changes the city's waste and who wants other cities "
             "to keep their baseline tonnage states the plan's total moved by "
-            "that change, so a city that diverts sends the site less and no "
-            "neighbour fills the room. See ``site_inflow.site_intake``. Ask "
-            "for the split with ``with_site_emissions=True``, and for each "
+            "that change, and states those cities' tonnage as "
+            "``other_waste_mass``, so a city that diverts sends the site less "
+            "and no neighbour fills the room. See ``site_inflow.site_intake``. "
+            "Ask for the split with ``with_site_emissions=True``, and for each "
             "site's tonnage with ``with_mass_flow=True``."
         ),
     )
+    # decision: adst-site-takes-no-more-than-its-total
+    other_waste_mass: Optional[Variant[YearlyOptionalFloat]] = Field(
+        None,
+        description=(
+            "Of ``accepted_waste_mass``, the tons each year that come from "
+            "outside the city: other cities, private haulers. Omit (the "
+            "default) and they are whatever the total exceeds the city's "
+            "allocation by. Stated, the site takes them as they are, up to its "
+            "total, and the city's waste only up to the room left; the rest of "
+            "the city's share goes to ``other_landfills``. So a plan that sends "
+            "a full site more of the city's waste sends the rest on, rather "
+            "than pushing the neighbours' waste out. A null year, or a year "
+            "with no total, falls back to the default. A year missing from the "
+            "map takes the latest earlier year's entry (the first entry, before "
+            "any). Needs ``accepted_waste_mass``."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _other_waste_is_part_of_a_total(self) -> "CityLandfillSpec":
+        if self.other_waste_mass is not None and self.accepted_waste_mass is None:
+            raise ValueError(
+                "other_waste_mass is part of accepted_waste_mass, so it needs "
+                "one."
+            )
+        return self
 
 
 class OtherLandfillsSpec(CityLandfillSpec):
@@ -232,6 +259,17 @@ class OtherLandfillsSpec(CityLandfillSpec):
         if self.accepted_waste_mass is not None:
             raise ValueError(
                 "other_landfills take no accepted_waste_mass: they take only the "
+                "city's own waste."
+            )
+        return self
+
+    # Same name as the listed landfill's check, so it replaces it: other
+    # landfills take no total for this to be part of.
+    @model_validator(mode="after")
+    def _other_waste_is_part_of_a_total(self) -> "OtherLandfillsSpec":
+        if self.other_waste_mass is not None:
+            raise ValueError(
+                "other_landfills take no other_waste_mass: they take only the "
                 "city's own waste."
             )
         return self
@@ -1081,7 +1119,9 @@ def _with_other_landfills(request: AdvancedDSTCityRequest) -> AdvancedDSTCityReq
     always_open = (open_year, common.NEVER_CLOSES)
     listed_other = CityLandfillSpec.model_validate(
         {
-            **other.model_dump(exclude={"landfill_open_close", "accepted_waste_mass"}),
+            **other.model_dump(
+                exclude={"landfill_open_close", "accepted_waste_mass", "other_waste_mass"}
+            ),
             "landfill_open_close": {"baseline": always_open, "scenario": always_open},
         }
     )
@@ -1845,13 +1885,21 @@ def _cap_at_stated_totals(
         stated_base, stated_scen = common.optional_variant_series(
             spec.accepted_waste_mass, years, implement_year
         )
-        for variant, split, stated in (
-            ("baseline", baseline_split, stated_base),
-            ("scenario", scenario_split, stated_scen),
+        other_base, other_scen = (
+            common.optional_variant_series(spec.other_waste_mass, years, implement_year)
+            if spec.other_waste_mass is not None
+            else (None, None)
+        )
+        for variant, split, stated, stated_other in (
+            ("baseline", baseline_split, stated_base, other_base),
+            ("scenario", scenario_split, stated_scen, other_scen),
         ):
             allocated = residual[variant] * split[index]
             intake = site_inflow.site_intake(
-                allocated, stated, can_overflow=overflow_to is not None
+                allocated,
+                stated,
+                can_overflow=overflow_to is not None,
+                stated_other=stated_other,
             )
             intakes[variant].append(intake)
             if overflow_to is None or not intake.overflow.to_numpy().any():

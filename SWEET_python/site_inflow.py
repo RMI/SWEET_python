@@ -10,7 +10,8 @@ gate total, not this city's share of it.
 
 So a site may state ``accepted_waste_mass``: everything crossing its weighbridge
 in a year, from every source. Whatever that exceeds the city's own allocation is
-modeled as a second stream at the same site. A total *below* the city's
+modeled as a second stream at the same site, or the part of it the caller says
+comes from elsewhere (``other_waste_mass``). A total *below* the city's
 allocation caps it: the site takes no more than its total, and the rest of the
 city's share goes to other landfills (``site_intake``).
 
@@ -173,37 +174,50 @@ def site_intake(
     stated: pd.Series,
     *,
     can_overflow: bool,
+    stated_other: Optional[pd.Series] = None,
 ) -> SiteIntake:
     """Split a site's stated total into the city's waste and everyone else's.
 
     ``allocated`` is what the city's shares send the site; ``stated`` is the
-    site's total, NaN in a year it states none.
+    site's total, NaN in a year it states none. ``stated_other`` is the part of
+    that total from outside the city, where the caller states it, NaN (or
+    ``None`` throughout) where it doesn't.
 
     **The site takes no more than its total.** The city's waste here is its
-    allocation, capped at the total. Whatever the city's shares send beyond it
-    is ``overflow``, which the caller routes to other landfills: a site
-    receives what it receives, and a share the user typed doesn't make it
-    bigger. Where the request has nowhere to route it (``can_overflow`` is
-    false, no other landfills), the site takes the city's whole allocation, as
-    it did before stated totals capped anything.
+    allocation, capped at the room the total leaves it. Whatever the city's
+    shares send beyond that is ``overflow``, which the caller routes to other
+    landfills: a site receives what it receives, and a share the user typed
+    doesn't make it bigger. Where the request has nowhere to route it
+    (``can_overflow`` is false, no other landfills), the site takes the city's
+    whole allocation, as it did before stated totals capped anything.
 
-    **Whatever the total exceeds the allocation by is waste from elsewhere**
-    (``other``); a total at or below it is none.
+    **Waste from elsewhere** (``other``) is ``stated_other`` where it is
+    stated, up to the total, and the city's room is what is left of the total.
+    Elsewhere it is whatever the total exceeds the allocation by, so the room
+    is the whole total; a total at or below the allocation is then none.
 
     Each variant is read on its own: a total is what the site receives in that
     variant. A caller whose plan changes the city's waste, and who wants other
     cities to keep their baseline tonnage, states the plan's total moved by
-    that change -- WasteMAP's advanced DST does (``siteGateTonsForYear``) --
-    so a tonne the city diverts is a tonne the site no longer receives rather
-    than room a neighbour fills.
+    that change and states those cities' tonnage as ``stated_other`` --
+    WasteMAP's advanced DST does (``siteGateTonsForYear``). Then a tonne the
+    city diverts is a tonne the site no longer receives rather than room a
+    neighbour fills, and a plan that sends a full site more of the city's
+    waste sends the rest on rather than pushing the neighbours' waste out.
 
     A year with no stated total takes exactly the allocation and nothing else,
     so a series stated for only some years caps only those.
     """
     has_total = stated.notna()
     other = (stated - allocated).clip(lower=0.0).where(has_total, 0.0)
+    room = stated
+    if stated_other is not None:
+        held = has_total & stated_other.notna()
+        held_tons = stated_other.clip(lower=0.0).clip(upper=stated)
+        other = other.where(~held, held_tons)
+        room = stated.where(~held, stated - held_tons)
     if can_overflow:
-        city = allocated.where(~has_total, allocated.clip(upper=stated)).clip(lower=0.0)
+        city = allocated.where(~has_total, allocated.clip(upper=room)).clip(lower=0.0)
     else:
         city = allocated.copy()
     overflow = (allocated - city).clip(lower=0.0)
