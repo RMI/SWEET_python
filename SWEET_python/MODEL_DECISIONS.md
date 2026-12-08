@@ -423,7 +423,7 @@ A site with a stated total takes no more of the city's waste than the total leav
 - **Kind:** method choice
 - **Why:** A site's total is measured at its gate. A share the user typed can't make the site take more, and burying more there contradicts the total.
 - **Paths:**
-  - `adst-city`: per year, only where a total is stated and the request has other landfills. Other cities keep the baseline's tonnage, so a plan's diversion lowers the site's intake.
+  - `adst-city`: per year and per variant, only where a total is stated and the request has other landfills. A total above the city's share is other cities' waste.
 - **Confidence:** medium
 - **Better:** Send the city's excess to its other named sites with room, before other landfills.
 - **Code:** `SWEET_python/advanced_dst_city.py` (2 places)

@@ -171,41 +171,39 @@ class SiteIntake(NamedTuple):
 def site_intake(
     allocated: pd.Series,
     stated: pd.Series,
-    reference: pd.Series,
     *,
     can_overflow: bool,
 ) -> SiteIntake:
     """Split a site's stated total into the city's waste and everyone else's.
 
     ``allocated`` is what the city's shares send the site; ``stated`` is the
-    site's total, NaN in a year it states none; ``reference`` is the city's
-    tonnage the total was stated against.
-
-    **Other cities' waste is the total less the reference, held.** In the
-    baseline the reference is the city's own allocation, so a total above it
-    is waste from elsewhere and a total at or below it is none. The scenario
-    passes the *baseline's* allocation where the baseline states a total: other
-    cities keep their baseline tonnage whatever this city's plan does, so a
-    tonne the city diverts is a tonne the site no longer receives, rather than
-    room a neighbour fills.
+    site's total, NaN in a year it states none.
 
     **The site takes no more than its total.** The city's waste here is its
-    allocation, capped at the room the total leaves after other cities (the
-    smaller of the total and the reference). Whatever the city's shares send
-    beyond that is ``overflow``, which the caller routes to other landfills: a
-    site receives what it receives, and a share the user typed doesn't make
-    it bigger. Where the request has nowhere to route it (``can_overflow`` is
+    allocation, capped at the total. Whatever the city's shares send beyond it
+    is ``overflow``, which the caller routes to other landfills: a site
+    receives what it receives, and a share the user typed doesn't make it
+    bigger. Where the request has nowhere to route it (``can_overflow`` is
     false, no other landfills), the site takes the city's whole allocation, as
     it did before stated totals capped anything.
+
+    **Whatever the total exceeds the allocation by is waste from elsewhere**
+    (``other``); a total at or below it is none.
+
+    Each variant is read on its own: a total is what the site receives in that
+    variant. A caller whose plan changes the city's waste, and who wants other
+    cities to keep their baseline tonnage, states the plan's total moved by
+    that change -- WasteMAP's advanced DST does (``siteGateTonsForYear``) --
+    so a tonne the city diverts is a tonne the site no longer receives rather
+    than room a neighbour fills.
 
     A year with no stated total takes exactly the allocation and nothing else,
     so a series stated for only some years caps only those.
     """
     has_total = stated.notna()
-    other = (stated - reference).clip(lower=0.0).where(has_total, 0.0)
+    other = (stated - allocated).clip(lower=0.0).where(has_total, 0.0)
     if can_overflow:
-        room = pd.concat([stated, reference], axis=1).min(axis=1)
-        city = allocated.where(~has_total, allocated.clip(upper=room)).clip(lower=0.0)
+        city = allocated.where(~has_total, allocated.clip(upper=stated)).clip(lower=0.0)
     else:
         city = allocated.copy()
     overflow = (allocated - city).clip(lower=0.0)

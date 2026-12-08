@@ -188,10 +188,10 @@ class CityLandfillSpec(BaseModel):
             "carry it in the city's emissions. Without ``other_landfills`` "
             "there is nowhere else for it, and the site takes the city's whole "
             "allocation.\n\n"
-            "The scenario half states the site's total under the plan, before "
-            "the plan's change to this city's waste. Other cities keep the "
-            "tonnage the baseline gives them (its total less the city's "
-            "allocation), so a city that diverts sends the site less and no "
+            "Each half is what the site receives in that variant. A caller "
+            "whose plan changes the city's waste and who wants other cities "
+            "to keep their baseline tonnage states the plan's total moved by "
+            "that change, so a city that diverts sends the site less and no "
             "neighbour fills the room. See ``site_inflow.site_intake``. Ask "
             "for the split with ``with_site_emissions=True``, and for each "
             "site's tonnage with ``with_mass_flow=True``."
@@ -1809,7 +1809,6 @@ def _cap_at_stated_totals(
     net_masses: Dict[str, pd.DataFrame],
     baseline_split: pd.DataFrame,
     scenario_split: pd.DataFrame,
-    baseline_accepting: pd.DataFrame,
     overflow_to: Optional[int],
 ) -> _CappedSplits:
     """The shares the model runs once each site takes no more than its total.
@@ -1823,11 +1822,7 @@ def _cap_at_stated_totals(
     same residual for every site, so scaling it scales that site's tonnage
     exactly.
 
-    In the baseline the total is stated against the city's own allocation. In
-    the scenario, against the baseline's allocation wherever the baseline
-    states a total and the site is open, so other cities keep their baseline
-    tonnage; elsewhere (a total only the plan states, a year the plan opens the
-    site) against the scenario's own.
+    Each variant's total is read against that variant's own allocation.
 
     ``overflow_to`` is ``None`` when the request has no other landfills: the
     shares are then left alone, and only other cities' waste is worked out.
@@ -1850,15 +1845,13 @@ def _cap_at_stated_totals(
         stated_base, stated_scen = common.optional_variant_series(
             spec.accepted_waste_mass, years, implement_year
         )
-        allocated_base = residual["baseline"] * baseline_split[index]
-        allocated_scen = residual["scenario"] * scenario_split[index]
-        held = stated_base.notna() & baseline_accepting[index]
-        for variant, allocated, stated, reference in (
-            ("baseline", allocated_base, stated_base, allocated_base),
-            ("scenario", allocated_scen, stated_scen, allocated_base.where(held, allocated_scen)),
+        for variant, split, stated in (
+            ("baseline", baseline_split, stated_base),
+            ("scenario", scenario_split, stated_scen),
         ):
+            allocated = residual[variant] * split[index]
             intake = site_inflow.site_intake(
-                allocated, stated, reference, can_overflow=overflow_to is not None
+                allocated, stated, can_overflow=overflow_to is not None
             )
             intakes[variant].append(intake)
             if overflow_to is None or not intake.overflow.to_numpy().any():
@@ -2195,7 +2188,7 @@ def run_advanced_dst_city(
     # take what a capped site's share sends it beyond its total.
     capped = _cap_at_stated_totals(
         request, years, implement_year, net_masses,
-        baseline_split, scenario_split, baseline_accepting,
+        baseline_split, scenario_split,
         overflow_to=n_landfills - 1 if had_other_landfills else None,
     )
     baseline_split, scenario_split = capped.baseline, capped.scenario

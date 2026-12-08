@@ -9,9 +9,8 @@ waste somewhere else should.
 
 Pinned here: the cap and where its excess goes, that a year stating no total
 caps nothing, that a request without other landfills keeps the old behaviour,
-and how the scenario reads a total -- other cities keep the baseline's
-tonnage, so a plan that diverts empties room at a full site only after its
-excess is gone.
+and that each variant reads its own total, so a plan that diverts empties room
+at a full site only after its excess is gone.
 """
 
 import numpy as np
@@ -174,20 +173,29 @@ def test_a_full_site_stays_full_when_the_plan_diverts():
     assert overflow.loc[IMPLEMENT_YEAR] < _flow(result)["sites_overflow"][0].loc[IMPLEMENT_YEAR]
 
 
-def test_other_cities_keep_their_baseline_tonnage_when_the_plan_diverts():
-    """150,000 t at a site the city sends 100,000 t: 50,000 t is someone else's, always."""
-    result = _run(_request([_site(_constant(150_000.0))], [1.0], scenario_compost=0.2))
+def test_each_variant_reads_its_own_total():
+    """A plan that diverts and states the total moved by it keeps its neighbours.
+
+    150,000 t at a site the city sends 100,000 t: 50,000 t is someone else's. A
+    plan composting a fifth sends the site 80,000 t, and a caller holding other
+    cities fixed states 130,000 t for it, as WasteMAP does.
+    """
+    moved = {y: (130_000.0 if y >= IMPLEMENT_YEAR else 150_000.0) for y in YEARS}
+    result = _run(
+        _request([_site(_constant(150_000.0), moved)], [1.0], scenario_compost=0.2)
+    )
     baseline, scenario = _flow(result), _flow(result, "scenario")
     np.testing.assert_allclose(baseline["sites_other"][0], 50_000.0, rtol=1e-9)
-    np.testing.assert_allclose(scenario["sites_other"][0], 50_000.0, rtol=1e-9)
-    # The city sends less, so the site receives less: no neighbour fills it.
-    gate = scenario["sites_received"][0] + scenario["sites_other"][0]
-    assert gate.loc[2040] < 150_000.0 - 1.0
+    landfilled = _landfilled(scenario)
+    np.testing.assert_allclose(
+        scenario["sites_other"][0].loc[IMPLEMENT_YEAR:],
+        (130_000.0 - landfilled).loc[IMPLEMENT_YEAR:],
+        rtol=1e-9,
+    )
     np.testing.assert_allclose(scenario["sites_overflow"][0], 0.0, atol=1e-9)
 
 
-def test_a_plan_sending_more_than_the_baseline_overflows_at_its_total():
-    """A plan total of 120,000 t holds 20,000 t for other cities and 100,000 t for the city."""
+def test_a_plan_sending_more_than_the_total_overflows():
     accepted = _constant(120_000.0)
     request = _request([_site(accepted)], [1.0])
     # The plan raises the city's waste by a quarter; the site's total stays.
@@ -195,19 +203,19 @@ def test_a_plan_sending_more_than_the_baseline_overflows_at_its_total():
         y: (GENERATED * 1.25 if y >= IMPLEMENT_YEAR else GENERATED) for y in YEARS
     }
     scenario = _flow(_run(request), "scenario")
-    np.testing.assert_allclose(scenario["sites_other"][0], 20_000.0, rtol=1e-9)
-    np.testing.assert_allclose(scenario["sites_received"][0].loc[IMPLEMENT_YEAR:], 100_000.0, rtol=1e-9)
-    np.testing.assert_allclose(
-        scenario["sites_overflow"][0].loc[IMPLEMENT_YEAR:], 25_000.0, rtol=1e-9
-    )
+    after = slice(IMPLEMENT_YEAR, None)
+    np.testing.assert_allclose(scenario["sites_received"][0].loc[after], 120_000.0, rtol=1e-9)
+    np.testing.assert_allclose(scenario["sites_other"][0].loc[after], 0.0, atol=1e-9)
+    np.testing.assert_allclose(scenario["sites_overflow"][0].loc[after], 5_000.0, rtol=1e-9)
+    assert scenario["sites_other"][0].loc[2000] == pytest.approx(20_000.0)
 
 
-def test_a_total_only_the_plan_states_is_read_against_the_plan_s_own_tonnage():
+def test_a_total_only_the_plan_states_takes_effect_from_the_implement_year():
     accepted = {y: None for y in YEARS}
     planned = {y: 120_000.0 for y in YEARS}
     scenario = _flow(_run(_request([_site(accepted, planned)], [1.0])), "scenario")
     assert scenario["sites_other"][0].loc[2040] == pytest.approx(20_000.0)
-    assert scenario["sites_other"][0].loc[2000] == 0.0  # before the implement year
+    assert scenario["sites_other"][0].loc[2000] == 0.0
 
 
 def test_other_landfills_say_the_excess_is_over_a_site_total():
