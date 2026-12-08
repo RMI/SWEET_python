@@ -16,7 +16,7 @@ asyncpg==0.32.0
     # via -r requirements.in
 certifi==2026.11.20
     # via -r requirements.in
-fastapi==0.165.0
+fastapi==0.165.2
     # via -r requirements.in
 geographiclib==2.1
     # via geopy
@@ -31,7 +31,7 @@ numpy==2.5.5
     #   scipy
 opentelemetry-api==1.45.0
     # via fastapi
-pandas==3.1.1
+pandas==3.1.2
     # via -r requirements.in
 psycopg2==2.9.13
     # via -r requirements.in
@@ -49,7 +49,7 @@ scipy==1.18.1
     # via -r requirements.in
 six==1.17.0
     # via python-dateutil
-sqlalchemy==2.1.9
+sqlalchemy==2.1.10
     # via -r requirements.in
 starlette==1.10.0
     # via fastapi
