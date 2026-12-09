@@ -141,7 +141,8 @@ the unknown close year (see `flaring-uniform`, `gas-capture-efficiency`, `missin
 - **What counts as capturing** (`oxidation`): `ct-site` uses Climate TRACE's capture-system flag, the
   site tool and advanced DST use an efficiency above 0, and the city paths use the capture bucket.
 - **MCF** (`mcf-by-type-and-depth`): a city's controlled-landfill share is modelled as a landfill
-  (1.0); a city's controlled-dumpsite share, like a site typed controlled dump, gets 0.6.
+  (1.0); a city's controlled-dumpsite share, like a site typed controlled dump, gets 0.6 unless the
+  city carries a dump depth.
 - **No population series** (`population-growth`): the city model uses the city's rates, a Custom
   Location world urban rates, `ct-site` Climate TRACE's rates, and the site tool asks the user.
 - **Two engines** (`monthly-from-decay-model`): `ct-site` runs the monthly engine; every other path
@@ -564,12 +565,13 @@ MCF is 1.0 at a sanitary landfill and 0.6 at either kind of dump. A dump with a 
 - **Why:** These are the IPCC 2006 defaults. Depth is unknown at nearly every dump, so dumps take IPCC's value for an uncategorised site.
 - **Paths:**
   - `ct-site`, `site-tool`, `adst-site`, `adst-city`: by type and the depth given. Climate TRACE sends 10 m, 2 m or none.
-  - `city-model`, `city-dst-scenario`, `custom-location`: the same values, never with a depth: `MCF_MANAGED_ANAEROBIC` for the two landfill buckets, `MCF_UNCATEGORISED` for the dumpsite and controlled dumpsite buckets.
+  - `city-model`, `city-dst-scenario`: `MCF_MANAGED_ANAEROBIC` for the two landfill buckets. Both dump buckets go through `mcf_for_site` with the city's `dump_depth`, unknown unless the caller gives one, as WasteMAP does for a city whose dump is one recorded site.
+  - `custom-location`: the same, never with a depth.
 - **Confidence:** medium
-- **Better:** Record depth at dumps, and send the city buckets through `mcf_for_site` so a change to the table reaches them.
+- **Better:** Record depth at dumps.
 - **Value:** `SWEET_python.mcf`: `MCF_BY_TYPE`, `DEEP_SITE_DEPTH_M`
-- **Code:** `SWEET_python/mcf.py`
-- **Reviewed:** 2026-10-22
+- **Code:** `SWEET_python/mcf.py`, `SWEET_python/city_params.py`
+- **Reviewed:** 2026-12-09
 
 ### `decay-rate-from-climate`
 

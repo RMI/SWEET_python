@@ -877,6 +877,10 @@ class CityParameters(BaseModel):
     sites_info_dict: Optional[Dict[str, Any]] = None
     bf: Optional[float] = None
     fraction_of_waste_df: Optional[pd.DataFrame] = None
+    # The waste depth in metres of the dump the city's dump shares go to, when its
+    # caller knows it (a city whose waste goes to one site with a recorded depth).
+    # None is unknown: both dump buckets take the uncategorised MCF.
+    dump_depth: Optional[float] = None
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -988,6 +992,14 @@ PUBLISHED_CONTROLLED_DUMPSITE_PERCENT = "Percent of Waste to Controlled Dumpsite
 #: the landfill with capture (0), the landfill without (1) and the dumpsite (2).
 CONTROLLED_DUMPSITE_LANDFILL = 3
 
+#: A cities-table row's dump depth in metres: the recorded depth of the one site a
+#: city's dump share goes to. A row without the column, or with it blank, leaves the
+#: depth unknown.
+DUMP_DEPTH_M = "dump_depth_m"
+
+#: The same depth in the published cities table the city DST opens a city from.
+PUBLISHED_DUMP_DEPTH_M = "Dumpsite Depth (m)"
+
 
 def _is_blank(value) -> bool:
     """None, NaN, or a string with nothing in it: a cell left empty."""
@@ -1010,6 +1022,27 @@ def _published_controlled_dumpsite_share(city_data: pd.DataFrame) -> float:
         return 0.0
     value = city_data[PUBLISHED_CONTROLLED_DUMPSITE_PERCENT].values[0]
     return 0.0 if _is_blank(value) else float(value) / 100
+
+
+def _dump_depth(value) -> Optional[float]:
+    """A dump depth in metres, or None when the cell is blank. Like
+    ``mcf.mcf_for_site``, a number is taken as given and a blank is unknown, never
+    shallow."""
+    return None if _is_blank(value) else float(value)
+
+
+def _row_dump_depth(row) -> Optional[float]:
+    """A cities-table row's dump depth: None when the row leaves it blank or has no
+    such column."""
+    return _dump_depth(row.get(DUMP_DEPTH_M))
+
+
+def _published_dump_depth(city_data: pd.DataFrame) -> Optional[float]:
+    """A published city's dump depth: None when the table has no such column, or
+    leaves it blank."""
+    if PUBLISHED_DUMP_DEPTH_M not in city_data.columns:
+        return None
+    return _dump_depth(city_data[PUBLISHED_DUMP_DEPTH_M].values[0])
 
 
 def _published_takes(shares: dict, mixes: dict) -> dict:
@@ -1376,6 +1409,7 @@ class City:
             mef_compost=mef_compost,
             waste_mass=waste_mass,
             non_compostable_not_targeted_total=non_compostable_not_targeted_total,
+            dump_depth=_published_dump_depth(city_data),
             year_of_data_pop=year_of_data_pop,
             scenario=scenario,
             city_instance_attrs=city_instance_attrs,
@@ -1646,6 +1680,7 @@ class City:
                 waste_mass=waste_mass,
                 waste_masses=waste_masses,
                 non_compostable_not_targeted_total=non_compostable_not_targeted_total,
+                dump_depth=_published_dump_depth(city_data),
                 year_of_data_pop=year_of_data_pop,
                 scenario=scenario,
                 city_instance_attrs=city_instance_attrs,
@@ -2424,6 +2459,7 @@ class City:
                 temperature=temperature,
                 waste_burning_emissions=None,
                 non_compostable_not_targeted_total=non_compostable_not_targeted_total,
+                dump_depth=_row_dump_depth(row),
                 source_pop=data_source,
             )
             self.baseline_parameters = baseline
@@ -4820,9 +4856,13 @@ class City:
                 open_date=MODEL_START_YEAR,
                 close_date=MODEL_END_YEAR,
                 site_type="dumpsite",
-                # The generic city split carries no depth, so the dumpsite bucket
-                # takes the uncategorised MCF (see SWEET_python.mcf).
-                mcf=pd.Series(mcf_defaults.MCF_UNCATEGORISED, index=years),
+                # decision: mcf-by-type-and-depth
+                # By the city's dump depth: unknown, the usual case, is the
+                # uncategorised MCF (see SWEET_python.mcf).
+                mcf=pd.Series(
+                    mcf_defaults.mcf_for_site(mcf_defaults.DUMPSITE_TYPE, city_parameters.dump_depth),
+                    index=years,
+                ),
                 city_params_dict=city_params_dict,
                 city_instance_attrs=city_parameters.city_instance_attrs,
                 landfill_index=2,
@@ -4831,14 +4871,19 @@ class City:
                 fraction_of_waste_vector=pd.Series(city_parameters.split_fractions.dumpsite, index=years),
             )
             # Last, so the first three keep the places the DST levers index them by.
-            # Like the dumpsite it has no depth, so it takes the uncategorised MCF,
-            # an open dump's too (see SWEET_python.mcf); its cover oxidises more
-            # than an open dump's (SWEET_python.oxidation).
+            # It takes the city's dump depth too, so its MCF is the dumpsite's (see
+            # SWEET_python.mcf); its cover oxidises more than an open dump's
+            # (SWEET_python.oxidation).
             controlled_dumpsite = Landfill(
                 open_date=MODEL_START_YEAR,
                 close_date=MODEL_END_YEAR,
                 site_type="controlled_dumpsite",
-                mcf=pd.Series(mcf_defaults.MCF_UNCATEGORISED, index=years),
+                mcf=pd.Series(
+                    mcf_defaults.mcf_for_site(
+                        mcf_defaults.CONTROLLED_DUMPSITE_TYPE, city_parameters.dump_depth
+                    ),
+                    index=years,
+                ),
                 city_params_dict=city_params_dict,
                 city_instance_attrs=city_parameters.city_instance_attrs,
                 landfill_index=CONTROLLED_DUMPSITE_LANDFILL,
@@ -7585,11 +7630,13 @@ class City:
                     :implement_year
                 ] = oxidation.OX_NO_CAPTURE["dumpsite"]
                 # Converting the dumpsite to a controlled dumpsite leaves MCF
-                # unchanged: both dump types take the uncategorised 0.6 (see
-                # SWEET_python.mcf). The conversion's benefit here comes from the
-                # gas capture and oxidation set just above.
+                # unchanged: at the same depth both dump types take the same MCF
+                # (see SWEET_python.mcf). The conversion's benefit here comes from
+                # the gas capture and oxidation set just above.
                 scenario_parameters.landfills[2].mcf = pd.Series(
-                    mcf_defaults.MCF_UNCATEGORISED,
+                    mcf_defaults.mcf_for_site(
+                        mcf_defaults.CONTROLLED_DUMPSITE_TYPE, scenario_parameters.dump_depth
+                    ),
                     index=range(MODEL_START_YEAR, MODEL_END_YEAR + 1),
                 )
                 # The controlled dumpsite gets gas capture and stays a controlled
