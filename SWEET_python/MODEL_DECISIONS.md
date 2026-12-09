@@ -200,7 +200,7 @@ A site or city with no usable composition takes its country's mix, else its regi
   - `site-tool`: the caller's mix, except over the years a Climate TRACE series covers, which keep that series' mix (or split a total by the caller's). The location prefill uses `country`, else `region`.
   - `adst-site`, `adst-city`: the caller's mix, which may change by year.
 - **Confidence:** medium
-- **Better:** Use a site's own composition when reported (Climate TRACE issue #146), and let the mix change over time. Give `city-model` a generated mix and `ct-site` and `site-tool` a disposed one; `defaults_2019` now keeps both apart.
+- **Better:** Use a site's own composition when reported (Climate TRACE issue #146), else its linked city's mix, and let the mix change over time. Give `city-model` a generated mix and `ct-site` and `site-tool` a disposed one; `defaults_2019` keeps both apart.
 - **Value:** `SWEET_python.defaults_2019`: `WASTE_FRACTIONS_COUNTRY` (with `WASTE_FRACTIONS_COUNTRY_ADDED` for countries IPCC lacks), `WASTE_FRACTION_DEFAULTS`
 - **Code:** `SWEET_python/defaults_2019.py`, `SWEET_python/city_params.py`
 - **Reviewed:** 2026-10-22
