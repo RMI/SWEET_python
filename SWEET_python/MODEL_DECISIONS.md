@@ -147,8 +147,8 @@ the unknown close year (see `flaring-uniform`, `gas-capture-efficiency`, `missin
 - **No population series** (`population-growth`): the city model uses the city's rates, a Custom
   Location world urban rates, `ct-site` Climate TRACE's rates, and the site tool asks the user.
 - **Two engines** (`monthly-from-decay-model`): `ct-site` runs the monthly engine; every other path
-  runs the annual one. They differ in timing, and in which year's decay rate and MCF apply when those
-  change over time.
+  runs the annual one. They differ in timing, and in which year's decay rate applies when it changes
+  over time. Both apply MCF by the year the methane is made (`mcf-by-emission-year`).
 - **Diversion defaults** (`diversion-defaults`): a Custom Location always takes its country's
   composting and incineration shares; a city takes them only when it reports no diversion and its
   landfill shares add up to under 99%.
