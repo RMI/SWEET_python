@@ -384,6 +384,10 @@ def mcf_series(
 ) -> pd.Series:
     """MCF series for one landfill: baseline type before implement_year, scenario after.
 
+    The engine reads each year's value as the site's condition in the year the
+    methane is made, so the scenario's MCF applies to all the waste in the site
+    from ``implement_year``, not only to waste buried from then on.
+
     Depth selects the IPCC unmanaged category for a dump - deeper than
     ``DEEP_SITE_DEPTH_M`` is 0.8, at or below is 0.4. A depth of ``None`` means
     unknown and keeps the per-type uncategorised value. See ``SWEET_python.mcf``.
