@@ -143,7 +143,8 @@ the unknown close year (see `flaring-uniform`, `gas-capture-efficiency`, `missin
 - **What counts as capturing** (`oxidation`): `ct-site` uses Climate TRACE's capture-system flag, the
   site tool and advanced DST use an efficiency above 0, and the city paths use the capture bucket.
 - **MCF** (`mcf-by-type-and-depth`): a city's controlled-landfill share is modelled as a landfill
-  (1.0); a city's controlled-dumpsite share, like a site typed controlled dump, gets 0.6.
+  (1.0); a city's controlled-dumpsite share, like a site typed controlled dump, gets 0.6 unless the
+  city carries a dump depth.
 - **No population series** (`population-growth`): the city model uses the city's rates, a Custom
   Location world urban rates, `ct-site` Climate TRACE's rates, and the site tool asks the user.
 - **Two engines** (`monthly-from-decay-model`): `ct-site` runs the monthly engine; every other path
@@ -202,7 +203,7 @@ A site or city with no usable composition takes its country's mix, else its regi
   - `site-tool`: the caller's mix, except over the years a Climate TRACE series covers, which keep that series' mix (or split a total by the caller's). The location prefill uses `country`, else `region`.
   - `adst-site`, `adst-city`: the caller's mix, which may change by year.
 - **Confidence:** medium
-- **Better:** Use a site's own composition when reported (Climate TRACE issue #146), and let the mix change over time. Give `city-model` a generated mix and `ct-site` and `site-tool` a disposed one; `defaults_2019` now keeps both apart.
+- **Better:** Use a site's own composition when reported (Climate TRACE issue #146), else its linked city's mix, and let the mix change over time. Give `city-model` a generated mix and `ct-site` and `site-tool` a disposed one; `defaults_2019` keeps both apart.
 - **Value:** `SWEET_python.defaults_2019`: `WASTE_FRACTIONS_COUNTRY` (with `WASTE_FRACTIONS_COUNTRY_ADDED` for countries IPCC lacks), `WASTE_FRACTION_DEFAULTS`
 - **Code:** `SWEET_python/defaults_2019.py`, `SWEET_python/city_params.py`
 - **Reviewed:** 2026-10-22
@@ -237,26 +238,27 @@ Every tonne a city generates is diverted or disposed of. None is left uncollecte
 
 ### `population-growth`
 
-Waste grows with the country's UN population each year. A Climate TRACE site near a UN-listed city grows with that city. A big UN-listed city keeps its own two UN rates. With no usable series, fixed rates apply.
+Waste grows with the country's UN population each year. A city or Climate TRACE site handed a UN city's population grows with that city. Other big UN-listed cities keep their two UN rates. Else fixed rates apply.
 
 - **Kind:** fallback
 - **Why:** Population is the main driver of how much waste a place generates over time, and a big city can outgrow its country.
 - **Options, best first:**
-  1. `un-city-series`: the nearby city's UN population by year, which the caller supplies. Outside the city's years it moves with the country's population.
+  1. `un-city-series`: the UN population by year of the city the caller matched, any size. Outside the city's years it moves with the country's population.
   2. `un-city-rates`: a UN-listed city of 300,000 or more, with plausible rates, compounds its own historic and future UN rates.
   3. `un-population`: the country's UN World Population Prospects 2024 population, by year, from SWEET's table.
   4. `constant-rate`: fixed historic and future rates, when there is no usable yearly series.
 - **Paths:**
-  - `city-model`, `city-dst-scenario`: all three; `constant-rate` is the city's own rates. `city_population_trajectory` gives the same answer to a caller that stores it.
+  - `city-model`: `un-city-series` when the row carries `city_population_by_year`, else the other three; `constant-rate` is the city's own rates.
+  - `city-dst-scenario`: the same, through the trajectory the caller stored from `city_population_trajectory`, given the same UN figures.
   - `custom-location`: `un-population`, else world urban-population rates.
   - `site-tool`: `un-population`, else an error asking for a rate. A rate the user sets compounds both ways; −100% is meant to hold waste flat.
   - `ct-site`: `un-city-series` when the row carries a city, else the country series Climate TRACE hands in, gaps held at the nearest year, else its rates. An anchor year outside 1970–2050 takes the rates.
 - **Confidence:** medium
-- **Better:** Use one fallback on every path, and UN city trajectories rather than two rates for listed cities.
+- **Better:** Use one fallback on every path, and a UN city series for every listed city, not two rates for the ones the caller leaves unmatched.
 - **Known problem:** in `site-tool`, a −100% rate holds only the baseline flat; the scenario's waste goes to zero or infinity, because its growth factors skip the zero-rate guard.
 - **Value:** `SWEET_python/pops_yearly.csv`; `city_params`: `UN_LISTED_CITY_MIN_POPULATION`, `PLAUSIBLE_CITY_GROWTH`, `FALLBACK_GROWTH_RATE_HISTORIC`, `FALLBACK_GROWTH_RATE_FUTURE`
-- **Code:** `SWEET_python/class_defs.py`, `SWEET_python/population.py`
-- **Reviewed:** 2026-10-26
+- **Code:** `SWEET_python/class_defs.py`, `SWEET_python/city_params.py`, `SWEET_python/population.py`
+- **Reviewed:** 2026-12-08
 
 ### `intake-follows-population`
 
@@ -578,12 +580,13 @@ MCF is 1.0 at a sanitary landfill and 0.6 at either kind of dump. A dump with a 
 - **Why:** These are the IPCC 2006 defaults. Depth is unknown at nearly every dump, so dumps take IPCC's value for an uncategorised site.
 - **Paths:**
   - `ct-site`, `site-tool`, `adst-site`, `adst-city`: by type and the depth given. Climate TRACE sends 10 m, 2 m or none.
-  - `city-model`, `city-dst-scenario`, `custom-location`: the same values, never with a depth: `MCF_MANAGED_ANAEROBIC` for the two landfill buckets, `MCF_UNCATEGORISED` for the dumpsite and controlled dumpsite buckets.
+  - `city-model`, `city-dst-scenario`: `MCF_MANAGED_ANAEROBIC` for the two landfill buckets. Both dump buckets go through `mcf_for_site` with the city's `dump_depth`, unknown unless the caller gives one, as WasteMAP does for a city whose dump is one recorded site.
+  - `custom-location`: the same, never with a depth.
 - **Confidence:** medium
-- **Better:** Record depth at dumps, and send the city buckets through `mcf_for_site` so a change to the table reaches them.
+- **Better:** Record depth at dumps.
 - **Value:** `SWEET_python.mcf`: `MCF_BY_TYPE`, `DEEP_SITE_DEPTH_M`
-- **Code:** `SWEET_python/mcf.py`
-- **Reviewed:** 2026-10-22
+- **Code:** `SWEET_python/mcf.py`, `SWEET_python/city_params.py`
+- **Reviewed:** 2026-12-09
 
 ### `mcf-by-emission-year`
 
@@ -703,8 +706,8 @@ Monthly values come from SWEET's monthly decay model, with each year's waste spr
   - `ct-site`: the only path that runs the monthly engine. Its diversion emissions are spread at a twelfth a month.
 - **Confidence:** medium
 - **Better:** Make the monthly and annual engines agree on timing, and on which year's decay rate applies. They already agree on MCF (`mcf-by-emission-year`).
-- **Code:** `SWEET_python/model_v2.py`
-- **Reviewed:** 2026-10-22
+- **Code:** `SWEET_python/city_params.py`, `SWEET_python/model_v2.py`
+- **Reviewed:** 2026-12-10
 
 ### `inert-waste-types`
 
