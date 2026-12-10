@@ -4,6 +4,11 @@ MCF is the fraction of the degradable carbon deposited at a site that decomposes
 anaerobically. It multiplies modelled methane generation linearly, so a change
 here moves every downstream emissions number by the same proportion.
 
+Both decay engines apply a site's MCF by the year the methane is made, not the
+year the waste was buried. A site whose type changes, such as a dump upgraded
+to a landfill, applies its new MCF to all the waste in it from that year
+(``model_v2``; decision ``mcf-by-emission-year``).
+
 Every MCF in SWEET resolves through :func:`mcf_for_site`. The table used to be
 copied literally into ten call sites across ``city_params`` and ``dst_common``,
 which is how the values drifted apart; do not reintroduce a literal.

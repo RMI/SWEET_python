@@ -130,7 +130,16 @@ class SWEET:
 
             # Vectorized waste mass, L_0, and MCF computation.
             waste_masses = waste_mass_df.loc[year_range, waste].values[:, None]
-            mcf_values = mcf.loc[year_range].values[:, None]
+            # MCF is the site's condition in the year the methane is made, so it
+            # indexes the EMISSION year (column j, [None, :]), as oxidation and
+            # capture do below and as the monthly engine always has. A dump
+            # upgraded to a landfill makes the waste already in it anaerobic
+            # too: from the upgrade year, all of it decays at the landfill's
+            # MCF. Indexing by deposit year (row i, [:, None]) left legacy waste
+            # at the dump's 0.6 for good, so an upgrade barely moved a site's
+            # methane. A constant MCF gives the same answer either way.
+            # decision: mcf-by-emission-year
+            mcf_values = mcf.loc[year_range].values[None, :]
             ch4_produce = (
                 ks_values
                 # decision: methane-potential-by-waste-type
@@ -328,6 +337,8 @@ class SWEET:
             # Vectorized CH4 production (emission-time k)
             waste_input = waste_mass_monthly[None, :]
             k_emit = ks_monthly[:, None]
+            # Rows here are the emission month, so MCF is the emission month's.
+            # decision: mcf-by-emission-year
             mcf_matrix = mcf_monthly[:, None]
             dt_emit = month_fracs[:, None]
             ch4_matrix = (L0 * waste_input * decay) * (k_emit * dt_emit) * mcf_matrix
