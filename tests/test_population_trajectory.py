@@ -9,17 +9,21 @@ country trajectories to what a Custom Location grows by, and `load_csv_new` to t
 series it is handed.
 """
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from SWEET_python import city_params
+from SWEET_python.class_defs import growth_factors_for_years
 from SWEET_python.city_params import (
     City,
     city_population_trajectory,
     country_population_trajectory,
 )
 from SWEET_python.population import country_population_series
+from test_default_waste_per_capita import _row as _cities_query_row
 from test_load_csv_composition import CITIES, _cities_table_row
 
 YEARS = list(range(1970, 2051))
@@ -51,25 +55,54 @@ def test_any_other_city_follows_its_countrys_un_population(population, historic,
     )
 
 
-def test_a_citys_own_un_points_replace_the_shape():
-    points = {2000: 1_000_000, 2010: 1_100_000, 2020: 1_210_000}  # +10% a decade
+#: A city's UN population (World Urbanization Prospects style): +10% a decade between
+#: its first and last years, nothing before 2000 (it was under 50,000) or after 2030.
+UN_POINTS = {2000: 1_000_000, 2010: 1_100_000, 2020: 1_210_000, 2030: 1_331_000}
 
+
+@pytest.mark.parametrize(
+    "population, historic, future",
+    [(2_000_000.0, 1.05, 1.05), (250_000.0, 1.05, 1.05), (1_800_000.0, 1.0022, 1.1687)],
+    ids=["a big city", "a town under 300k", "implausible rates"],
+)
+def test_a_citys_own_un_population_replaces_the_shape(population, historic, future):
     trajectory, source = city_population_trajectory(
-        "BRA", 2015, 2_000_000.0, 1.05, 1.05, city_points=points
+        "BRA", 2015, population, historic, future, city_points=UN_POINTS
     )
+    brazil = country_population_series("BRA")
 
     assert source == city_params.UN_CITY_TRAJECTORY == "UN city trajectory"
-    assert trajectory.loc[2015] == pytest.approx(2_000_000.0, rel=1e-14)
-    decade = 1.1
-    assert trajectory.loc[2025] / trajectory.loc[2015] == pytest.approx(decade, rel=1e-12)
-    # Beyond the last point it keeps the last pair's rate, and before the first the first's.
-    assert trajectory.loc[2050] / trajectory.loc[2020] == pytest.approx(decade**3, rel=1e-12)
-    assert trajectory.loc[1970] / trajectory.loc[2000] == pytest.approx(decade**-3, rel=1e-12)
+    assert trajectory.loc[2015] == pytest.approx(population, rel=1e-14)
+    # Between the UN's years: constant growth from one figure to the next.
+    assert trajectory.loc[2020] / trajectory.loc[2010] == pytest.approx(1.1, rel=1e-12)
+    assert trajectory.loc[2015] / trajectory.loc[2010] == pytest.approx(1.1**0.5, rel=1e-12)
+    # Outside them it moves with the country, as a Climate TRACE site near a city does.
+    assert trajectory.loc[1970] / trajectory.loc[2000] == pytest.approx(
+        brazil.loc[1970] / brazil.loc[2000], rel=1e-12
+    )
+    assert trajectory.loc[2050] / trajectory.loc[2030] == pytest.approx(
+        brazil.loc[2050] / brazil.loc[2030], rel=1e-12
+    )
 
 
-def test_one_un_point_is_not_a_trajectory():
-    with pytest.raises(ValueError, match="at least two"):
-        city_population_trajectory("BRA", 2015, 2e6, 1.05, 1.05, city_points={2020: 1e6, 2025: np.nan})
+def test_the_un_population_may_come_as_json_text():
+    """Climate TRACE and WasteMAP carry it on a row as text, keyed by year as a string."""
+    as_text = json.dumps({str(year): people for year, people in UN_POINTS.items()})
+
+    from_text = city_population_trajectory("BRA", 2015, 2e6, 1.05, 1.05, city_points=as_text)
+    from_mapping = city_population_trajectory("BRA", 2015, 2e6, 1.05, 1.05, city_points=UN_POINTS)
+
+    pd.testing.assert_series_equal(from_text[0], from_mapping[0])
+    assert from_text[1] == from_mapping[1]
+
+
+@pytest.mark.parametrize("city_points", [None, "", {}, {2020: np.nan, 2025: 0}], ids=repr)
+def test_no_usable_un_figure_grows_the_city_as_before(city_points):
+    with_points = city_population_trajectory("NGA", 2020, 15e6, 1.0556, 1.036, city_points=city_points)
+    without = city_population_trajectory("NGA", 2020, 15e6, 1.0556, 1.036)
+
+    pd.testing.assert_series_equal(with_points[0], without[0])
+    assert with_points[1] == without[1] == city_params.UN_CITY_RATES
 
 
 def test_a_country_trajectory_is_its_un_population_in_people():
@@ -198,3 +231,65 @@ def test_a_custom_location_scenario_grows_along_the_trajectory_it_is_handed():
     waste = city.scenario_parameters[0].waste_generated_df.df.sum(axis=1)
 
     assert waste.loc[2050] == pytest.approx(waste.loc[2030], rel=1e-12)
+
+
+#: Eldoret's cities-query row (Kenya, 167,016 people in 2005, its WUP 2018 rates), with
+#: and without the UN's own population for it.
+ELDORET = ("Kenya", "KEN", 167_016, 2005, 1.0551, 1.0405)
+ELDORET_UN = {1985: 105_000, 1995: 150_000, 2005: 210_000, 2025: 480_000, 2050: 900_000}
+
+
+def _loaded_city(**extra):
+    city = City("Eldoret")
+    city.load_andre_params(_cities_query_row(*ELDORET, **extra))
+    return city.baseline_parameters
+
+
+def _waste(params):
+    frame = getattr(params.waste_generated_df, "df", params.waste_generated_df)
+    return frame.sum(axis=1)
+
+
+def test_a_cities_row_with_the_citys_un_population_grows_the_city_along_it():
+    """The map build hands a city its UN population on the row it loads, as JSON text."""
+    params = _loaded_city(city_population_by_year=json.dumps(ELDORET_UN))
+    waste = _waste(params)
+    kenya = country_population_series("KEN")
+
+    assert waste.loc[2025] / waste.loc[2005] == pytest.approx(480_000 / 210_000, rel=1e-12)
+    assert waste.loc[2015] / waste.loc[2005] == pytest.approx((480_000 / 210_000) ** 0.5, rel=1e-12)
+    # Before the UN's first year the city moves with Kenya.
+    assert waste.loc[1970] / waste.loc[1985] == pytest.approx(kenya.loc[1970] / kenya.loc[1985], rel=1e-12)
+    # The rates a person reads, and the cities table publishes, are the series' averages.
+    assert params.city_growth_rate_historic == params.growth_rate_historic
+    assert params.city_growth_rate_future == params.growth_rate_future
+    assert params.growth_rate_future == pytest.approx((900_000 / 210_000) ** (1 / 45), rel=1e-12)
+
+
+def test_the_stored_trajectory_is_the_growth_the_loader_applied():
+    """WasteMAP stores city_population_trajectory's answer for the city DST, so it must
+    match what load_andre_params grew the map's city by."""
+    params = _loaded_city(city_population_by_year=json.dumps(ELDORET_UN))
+    years = np.arange(1970, 2051)
+
+    trajectory, source = city_population_trajectory(
+        "KEN", 2005, 167_016.0, params.city_growth_rate_historic, params.city_growth_rate_future,
+        city_points=json.dumps(ELDORET_UN),
+    )
+
+    assert source == city_params.UN_CITY_TRAJECTORY
+    np.testing.assert_allclose(
+        trajectory.to_numpy() / 167_016.0,
+        growth_factors_for_years(years, 2005, params.growth_rate_historic,
+                                 params.growth_rate_future, params.population_series),
+        rtol=1e-14,
+    )
+
+
+@pytest.mark.parametrize("value", [None, np.nan, ""], ids=repr)
+def test_a_cities_row_without_a_un_population_loads_as_before(value):
+    with_column = _loaded_city(city_population_by_year=value)
+    without = _loaded_city()
+
+    pd.testing.assert_series_equal(_waste(with_column), _waste(without))
+    assert with_column.city_growth_rate_historic == without.city_growth_rate_historic == 1.0551
