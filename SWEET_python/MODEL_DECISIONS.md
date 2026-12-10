@@ -105,6 +105,7 @@ Where the code applies a decision, a one-line comment names it:
 | [`diversion-split`](#diversion-split) | Diversion | method choice | medium |
 | [`food-waste-prevention`](#food-waste-prevention) | Diversion | method choice | medium |
 | [`mcf-by-type-and-depth`](#mcf-by-type-and-depth) | Decay model | fixed value | medium |
+| [`mcf-by-emission-year`](#mcf-by-emission-year) | Decay model | method choice | medium |
 | [`decay-rate-from-climate`](#decay-rate-from-climate) | Decay model | method choice | medium |
 | [`methane-potential-by-waste-type`](#methane-potential-by-waste-type) | Decay model | fixed value | high |
 | [`oxidation`](#oxidation) | Decay model | fallback | medium |
@@ -146,8 +147,8 @@ the unknown close year (see `flaring-uniform`, `gas-capture-efficiency`, `missin
 - **No population series** (`population-growth`): the city model uses the city's rates, a Custom
   Location world urban rates, `ct-site` Climate TRACE's rates, and the site tool asks the user.
 - **Two engines** (`monthly-from-decay-model`): `ct-site` runs the monthly engine; every other path
-  runs the annual one. They differ in timing, and in which year's decay rate and MCF apply when those
-  change over time.
+  runs the annual one. They differ in timing, and in which year's decay rate applies when it changes
+  over time. Both apply MCF by the year the methane is made (`mcf-by-emission-year`).
 - **Diversion defaults** (`diversion-defaults`): a Custom Location always takes its country's
   composting and incineration shares; a city takes them only when it reports no diversion and its
   landfill shares add up to under 99%.
@@ -573,6 +574,20 @@ MCF is 1.0 at a sanitary landfill and 0.6 at either kind of dump. A dump with a 
 - **Code:** `SWEET_python/mcf.py`, `SWEET_python/city_params.py`
 - **Reviewed:** 2026-12-09
 
+### `mcf-by-emission-year`
+
+A site's MCF applies by the year the methane is made. A site whose type or depth changes applies its new MCF to all the waste in it from that year.
+
+- **Kind:** method choice
+- **Why:** Upgrading a dump to a landfill compacts and covers the waste already there, so it turns anaerobic too. IPCC's inventory model fixes MCF when the waste is buried instead.
+- **Paths:**
+  - `site-tool`, `adst-site`, `adst-city`: a scenario's change of type or depth applies from its year to every year's waste in the site.
+  - `city-model`, `city-dst-scenario`, `custom-location`, `ct-site`: a site's MCF never changes over time here, so either rule gives the same numbers.
+- **Confidence:** medium
+- **Better:** Let an upgrade say whether it re-engineers the old waste (capping and compacting it) or only takes new waste into engineered cells.
+- **Code:** `SWEET_python/model_v2.py` (2 places)
+- **Reviewed:** 2026-12-10
+
 ### `decay-rate-from-climate`
 
 Each site or city gets one decay rate from its temperature, rainfall and waste mix (Wang et al. 2024), at least 0.04 a year, used for every waste type in every year.
@@ -676,7 +691,7 @@ Monthly values come from SWEET's monthly decay model, with each year's waste spr
 - **Paths:**
   - `ct-site`: the only path that runs the monthly engine. Its diversion emissions are spread at a twelfth a month.
 - **Confidence:** medium
-- **Better:** Make the monthly and annual engines agree on timing, and on which year's decay rate and MCF apply.
+- **Better:** Make the monthly and annual engines agree on timing, and on which year's decay rate applies. They already agree on MCF (`mcf-by-emission-year`).
 - **Code:** `SWEET_python/city_params.py`, `SWEET_python/model_v2.py`
 - **Reviewed:** 2026-12-10
 
