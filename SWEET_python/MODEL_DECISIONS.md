@@ -692,8 +692,8 @@ Monthly values come from SWEET's monthly decay model, with each year's waste spr
   - `ct-site`: the only path that runs the monthly engine. Its diversion emissions are spread at a twelfth a month.
 - **Confidence:** medium
 - **Better:** Make the monthly and annual engines agree on timing, and on which year's decay rate applies. They already agree on MCF (`mcf-by-emission-year`).
-- **Code:** `SWEET_python/model_v2.py`
-- **Reviewed:** 2026-10-22
+- **Code:** `SWEET_python/city_params.py`, `SWEET_python/model_v2.py`
+- **Reviewed:** 2026-12-10
 
 ### `inert-waste-types`
 
