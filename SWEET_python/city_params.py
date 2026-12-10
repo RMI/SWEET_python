@@ -568,6 +568,65 @@ def _site_intake_series(report_years, report_tonnes, years, growth_factor, fallb
     return series
 
 
+#: The columns a row reports its waste composition in, as percents (0-100), by the
+#: waste type each one feeds. WasteMAP's cities table and Climate TRACE use these names.
+COMPOSITION_PERCENT_COLUMNS = {
+    "food": "composition_food_organic_waste_percent",
+    "green": "composition_yard_garden_green_waste_percent",
+    "wood": "composition_wood_percent",
+    "paper_cardboard": "composition_paper_cardboard_percent",
+    "textiles": "composition_textiles_percent",
+    "plastic": "composition_plastic_percent",
+    "metal": "composition_metal_percent",
+    "glass": "composition_glass_percent",
+    "rubber": "composition_rubber_leather_percent",
+    "other": "composition_other_percent",
+}
+
+#: A reported composition is used only when its shares add up to within this range,
+#: as in the city model (``City.import_basics``, ``City.load_andre_params``).
+REPORTED_COMPOSITION_SUM_RANGE = (0.98, 1.02)
+
+
+def _row_value(row, key):
+    """``row[key]`` from a dict, a Series or a DataFrame's first row; NaN if it has none."""
+    if isinstance(row, pd.DataFrame):
+        return row[key].iloc[0] if key in row.columns and len(row) else np.nan
+    try:
+        return row[key] if key in row else np.nan
+    except TypeError:
+        return np.nan
+
+
+def _site_waste_composition(row, iso3, region):
+    """A site's waste mix, and whether it is the default rather than the site's own.
+
+    The site's own ``COMPOSITION_PERCENT_COLUMNS`` are used by the city model's rule: a
+    blank among reported values counts as 0, and the shares must add up to within
+    ``REPORTED_COMPOSITION_SUM_RANGE``. All blank or adding up to anything else, the
+    site takes its country's mix, else its region's
+    (``defaults_2019.waste_composition_for``).
+
+    Returns ``(mix, is_default)``. ``mix`` is a fraction per waste type, not yet scaled
+    to sum to 1; the caller does that.
+    """
+    # decision: waste-composition
+    reported = pd.Series(
+        {t: _row_value(row, COMPOSITION_PERCENT_COLUMNS[t]) for t in WASTE_TYPES}, dtype=object
+    )
+    # na_value: a nullable column (Float64) holds pd.NA, which a plain float cast refuses.
+    reported = pd.Series(
+        pd.to_numeric(reported, errors="coerce").to_numpy(dtype=float, na_value=np.nan),
+        index=reported.index,
+    ) / 100
+    if not reported.isna().all():
+        reported = reported.fillna(0)
+        low, high = REPORTED_COMPOSITION_SUM_RANGE
+        if low <= reported.sum() <= high:
+            return reported, False
+    return defaults_2019.waste_composition_for(iso3, region), True
+
+
 def _un_city_series(iso3, anchor_year, city_points):
     """The city's own UN population by year, its ends moved by its country's, or None.
 
@@ -4173,9 +4232,10 @@ class City:
                     temperature = np.nan
                     precip_zone = None
 
-            # Waste fractions
-            waste_fractions_defaults = True
-            waste_fractions = defaults_2019.waste_composition_for(self.iso3, self.region)
+            # Waste fractions: the site's own when its row reports a usable mix
+            waste_fractions, waste_fractions_defaults = _site_waste_composition(
+                canonical_row, self.iso3, self.region
+            )
 
             # Normalize waste fractions to sum to 1
             wf_norm = waste_fractions / waste_fractions.sum()
@@ -4427,9 +4487,10 @@ class City:
                     waste_mass *= growth_rate_future**year_difference
                     waste_per_capita = waste_mass * 1000 / population / 365
 
-            # Waste fractions
-            waste_fractions_defaults = True
-            waste_fractions = defaults_2019.waste_composition_for(self.iso3, self.region)
+            # Waste fractions: the site's own when its row reports a usable mix
+            waste_fractions, waste_fractions_defaults = _site_waste_composition(
+                canonical_row, self.iso3, self.region
+            )
 
             # Normalize waste fractions to sum to 1
             wf_norm = waste_fractions / waste_fractions.sum()
