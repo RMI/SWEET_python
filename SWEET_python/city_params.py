@@ -5799,6 +5799,8 @@ class City:
 
         Args:
             scenario (int): The scenario number to use (0 for baseline, or the number of the alternative scenario).
+            trace_monthly (bool): The landfills ran on the monthly engine (Climate TRACE). Each
+                month then adds a twelfth of its year's diversion emissions.
 
         Returns:
             None: Updates the emissions attributes in the scenario parameters.
@@ -5885,13 +5887,18 @@ class City:
             if not isinstance(summed_diversion_emissions.index, pd.DatetimeIndex):
                 summed_diversion_emissions.index = pd.to_datetime(summed_diversion_emissions.index, format='%Y')
 
-            # Resample to monthly frequency, forward-filling values, then divide by 12
+            # Each month takes a twelfth of its own year's diversion emissions.
+            # decision: monthly-from-decay-model
+            # Look the year up rather than resampling: the annual rows are dated
+            # 1 January, so a month-start resample ends at January of the last
+            # year. February to December 2050 then came out NaN, and 0 in
+            # total_emissions, while the landfills were still emitting.
+            months = summed_landfill_emissions.index
             monthly_diversion_emissions = (
-                summed_diversion_emissions
-                .resample('MS')  # Month Start frequency
-                .ffill()
-                .reindex(summed_landfill_emissions.index)
-                / 12  # Divide by 12 if you want monthly averages
+                summed_diversion_emissions.set_axis(summed_diversion_emissions.index.year)
+                .reindex(months.year)
+                .set_axis(months)
+                / 12
             )
             summed_emissions = sum(
                 [
