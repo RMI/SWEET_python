@@ -1,7 +1,9 @@
+import json
 import os
 import re
 import sys
 import unicodedata
+from collections.abc import Mapping
 from pathlib import Path
 
 sys.path.append("/app/SWEET_python/SWEET_python")
@@ -448,6 +450,100 @@ def _sent_elsewhere(citysite_rows):
         return np.zeros(len(citysite_rows), dtype=bool)
     flag = citysite_rows[SENT_ELSEWHERE_COLUMN].astype('boolean').fillna(False)
     return flag.to_numpy(dtype=bool)
+
+
+#: On a Climate TRACE city-site row: the tonnes that city sends this site in each year,
+#: as JSON text ``{"1970": t, ..., "2050": t}`` or a mapping. Climate TRACE builds them
+#: from the city's own waste by year and its % sent here by year. Present, the site's
+#: intake is the sum of its cities' tonnes and each city's share is its tonnes over that
+#: sum, in place of the site's own intake and :func:`_city_shares_of_site`.
+CITY_SITE_TONNES_COLUMN = "city_site_tonnes_by_year"
+
+
+def site_open_and_close_years(canonical_row):
+    """``(open_year, close_year)`` of a Climate TRACE site row, as both trace paths read them.
+
+    A blank or unknown open year ("NS", "NO SABE" and similar) is 1970, and so is any
+    earlier one. A blank close year is ``NEVER_CLOSES``. Climate TRACE calls this too, so
+    the years it places a city's waste in are the years SWEET takes it.
+    """
+    open_date = canonical_row['site_open_year']
+    if isinstance(open_date, str):
+        if open_date[-2:] == '.0':
+            open_date = int(open_date[:-2])
+        # decision: open-year-unknown
+        elif open_date in ['NS', 'NSNSNSNS', 'NSNS', 'NO SABE', 'NO SUPO']:
+            open_date = MODEL_START_YEAR
+        else:
+            open_date = int(open_date)
+    else:
+        if pd.isna(open_date) or open_date is None:
+            open_date = MODEL_START_YEAR
+        else:
+            open_date = int(open_date)
+    # decision: waste-before-1970-is-zero
+    if open_date < MODEL_START_YEAR:
+        open_date = MODEL_START_YEAR
+    if open_date == 20007:
+        open_date = 2007
+    close_date = canonical_row['site_close_year']
+    if isinstance(close_date, str):
+        if close_date[-2:] == '.0':
+            close_date = int(close_date[:-2])
+        else:
+            close_date = int(close_date)
+    else:
+        if pd.isna(close_date) or close_date is None:
+            close_date = NEVER_CLOSES
+        else:
+            close_date = int(close_date)
+    return open_date, close_date
+
+
+def site_intake_years(canonical_row, years_range):
+    """1.0 in each year a Climate TRACE site row takes waste, else 0.0 (see :func:`_intake_years`)."""
+    return _intake_years(years_range, *site_open_and_close_years(canonical_row))
+
+
+def _tonnes_by_year(value, years_range):
+    """One city's :data:`CITY_SITE_TONNES_COLUMN` value as a Series over *years_range*; ``None`` if blank."""
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, Mapping):
+        return None
+    tonnes = pd.Series({int(year): float(t) for year, t in value.items()}, dtype=float)
+    return tonnes.reindex(list(years_range)).fillna(0.0).clip(lower=0.0)
+
+
+def _city_site_tonnes(citysite_rows, years_range):
+    """The tonnes each linked city sends the site, by year (years x city), or ``None``.
+
+    ``None`` when the rows carry no :data:`CITY_SITE_TONNES_COLUMN`, or it is blank on
+    every row: the site then keeps its own intake and is split by
+    :func:`_city_shares_of_site`. A city is read from its first row with a value; its
+    other rows (one per year and gas-capture record) carry the same series.
+
+    A city with no value while another city at the site has one is an error: the site's
+    intake is the sum over its cities, and it would leave that city out.
+    """
+    if isinstance(citysite_rows, pd.Series):
+        citysite_rows = citysite_rows.to_frame().T
+    if CITY_SITE_TONNES_COLUMN not in citysite_rows.columns:
+        return None
+    parsed = {}
+    for city_id, value in zip(citysite_rows['city_id'], citysite_rows[CITY_SITE_TONNES_COLUMN]):
+        if city_id in parsed and parsed[city_id] is not None:
+            continue
+        parsed[city_id] = _tonnes_by_year(value, years_range)
+    missing = [city_id for city_id, tonnes in parsed.items() if tonnes is None]
+    if len(missing) == len(parsed):
+        return None
+    if missing:
+        raise ValueError(
+            f"{CITY_SITE_TONNES_COLUMN} is blank for cities {missing} at a site whose other "
+            "cities carry it; every linked city needs its tonnes, zeros included."
+        )
+    return pd.DataFrame(parsed, index=list(years_range))
 
 
 # The way this model is set up is based on the unit of a City, corresponding to the City class.
@@ -3350,36 +3446,7 @@ class City:
         )
 
         mcf = mcf_defaults.mcf_for_site(site_type_idx, depth)
-        open_date = canonical_row['site_open_year']
-        if isinstance(open_date, str):
-            if open_date[-2:] == '.0':
-                open_date = int(open_date[:-2])
-            # decision: open-year-unknown
-            elif open_date in ['NS', 'NSNSNSNS', 'NSNS', 'NO SABE', 'NO SUPO']:
-                open_date = MODEL_START_YEAR
-            else:
-                open_date = int(open_date)
-        else:
-            if pd.isna(open_date) or open_date is None:
-                open_date = MODEL_START_YEAR
-            else:
-                open_date = int(open_date)
-        # decision: waste-before-1970-is-zero
-        if open_date < MODEL_START_YEAR:
-            open_date = MODEL_START_YEAR
-        if open_date == 20007:
-            open_date = 2007
-        close_date = canonical_row['site_close_year']
-        if isinstance(close_date, str):
-            if close_date[-2:] == '.0':
-                close_date = int(close_date[:-2])
-            else:
-                close_date = int(close_date)
-        else:
-            if pd.isna(close_date) or close_date is None:
-                close_date = NEVER_CLOSES
-            else:
-                close_date = int(close_date)
+        open_date, close_date = site_open_and_close_years(canonical_row)
         fraction_of_waste_vector = _intake_years(self.years_range, open_date, close_date)
         id = int(canonical_row['asset_identifier'])
         oxidation_series = _build_oxidation_series(
@@ -3448,8 +3515,17 @@ class City:
         # Basic information
         self.years_range = range(MODEL_START_YEAR, MODEL_END_YEAR + 1)
 
+        # The tonnes each linked city sends the site, where Climate TRACE gives them: the
+        # site's intake is then their sum, in place of its own figures.
+        # decision: cities-set-site-intake
+        city_tonnes = _city_site_tonnes(citysite_rows, self.years_range) if citysite_rows is not None else None
+        intake_series = None if city_tonnes is None else city_tonnes.sum(axis=1)
+
         # Import basic information
-        basics_dict = self.import_basics_site(canonical_row, pop_data, usecase="trace", time_series_rows=time_series_rows)
+        basics_dict = self.import_basics_site(
+            canonical_row, pop_data, usecase="trace", time_series_rows=time_series_rows,
+            intake_series=intake_series,
+        )
         data_source_pop = basics_dict["data_source_pop"]
         year_of_data_pop = basics_dict["year_of_data_pop"]
         year_of_data_msw = basics_dict["year_of_data_msw"]
@@ -3575,36 +3651,7 @@ class City:
         )
 
         mcf = mcf_defaults.mcf_for_site(site_type_idx, depth)
-        open_date = canonical_row['site_open_year']
-        if isinstance(open_date, str):
-            if open_date[-2:] == '.0':
-                open_date = int(open_date[:-2])
-            # decision: open-year-unknown
-            elif open_date in ['NS', 'NSNSNSNS', 'NSNS', 'NO SABE', 'NO SUPO']:
-                open_date = MODEL_START_YEAR
-            else:
-                open_date = int(open_date)
-        else:
-            if pd.isna(open_date) or open_date is None:
-                open_date = MODEL_START_YEAR
-            else:
-                open_date = int(open_date)
-        # decision: waste-before-1970-is-zero
-        if open_date < MODEL_START_YEAR:
-            open_date = MODEL_START_YEAR
-        if open_date == 20007:
-            open_date = 2007
-        close_date = canonical_row['site_close_year']
-        if isinstance(close_date, str):
-            if close_date[-2:] == '.0':
-                close_date = int(close_date[:-2])
-            else:
-                close_date = int(close_date)
-        else:
-            if pd.isna(close_date) or close_date is None:
-                close_date = NEVER_CLOSES
-            else:
-                close_date = int(close_date)
+        open_date, close_date = site_open_and_close_years(canonical_row)
 
         id = int(canonical_row['asset_identifier'])
         oxidation_series = _build_oxidation_series(
@@ -3616,13 +3663,13 @@ class City:
         # decision: flaring-uniform
         flaring_series = pd.Series(DEFAULT_FLARE_EFFICIENCY, index=self.years_range)
         baseline._singapore_k(advanced_baseline=True)
-        if isinstance(citysite_rows, pd.DataFrame):
+        if city_tonnes is None and isinstance(citysite_rows, pd.DataFrame):
             # A site with one reported link-year arrives as one row, which takes the
             # site's whole intake. Rows added for years sent elsewhere don't change that.
             reported = citysite_rows[~_sent_elsewhere(citysite_rows)]
             if len(reported) == 1:
                 citysite_rows = reported.iloc[0]
-        if (citysite_rows is None) or (isinstance(citysite_rows, pd.Series)):
+        if city_tonnes is None and ((citysite_rows is None) or (isinstance(citysite_rows, pd.Series))):
             fraction_of_waste_vector = _intake_years(self.years_range, open_date, close_date)
             new_landfill = Landfill(
                 open_date=open_date,
@@ -3653,8 +3700,15 @@ class City:
         else:
             # Calculate a fraction_of_waste_vector for each city's waste contribution to the site
             # Simulates different city sources to the same landfill by making virtual extra landfills
-            cities_to_model = citysite_rows['city_id'].unique()
-            fraction_of_waste_df = _city_shares_of_site(citysite_rows, self.years_range)
+            if city_tonnes is not None:
+                # decision: cities-set-site-intake
+                # Each city's share is its tonnes over the year's sum, which is the site's
+                # intake, so each city's virtual landfill takes exactly its own tonnes.
+                fraction_of_waste_df = city_tonnes.div(city_tonnes.sum(axis=1), axis=0).fillna(0.0)
+                cities_to_model = fraction_of_waste_df.columns
+            else:
+                cities_to_model = citysite_rows['city_id'].unique()
+                fraction_of_waste_df = _city_shares_of_site(citysite_rows, self.years_range)
             # These per-city fractions are the only deposition gate for the virtual
             # landfills below, so zero them outside the operating window.
             operating_years = _intake_years(self.years_range, open_date, close_date) > 0
@@ -3898,13 +3952,16 @@ class City:
             "longitude": self.lon,
         }
     
-    def import_basics_site(self, canonical_row, pop_data, usecase='wastemap', time_series_rows=None) -> None:
+    def import_basics_site(self, canonical_row, pop_data, usecase='wastemap', time_series_rows=None, intake_series=None) -> None:
         """
         Import basic parameters for a city.
 
         Args:
             row (tuple): row[0] is the index of the row in the dataframe used for input,
             row[1] is the row itself.
+            intake_series: trace only. The site's intake in tonnes by year, already grown,
+                in place of the one built from its own figures (a site whose linked cities
+                set it, see ``citysite_estimate_trace``).
         Returns:
             None
         """
@@ -3937,7 +3994,25 @@ class City:
 
             # Check if row is a single row or multiple rows
             # decision: intake-follows-population
-            if (time_series_rows is None) or isinstance(time_series_rows, pd.Series):
+            if intake_series is not None:
+                # decision: cities-set-site-intake
+                # The tonnes the site's cities send it, summed by year. They already carry
+                # the cities' growth, so nothing grows them again below.
+                waste_mass_defaults = False
+                growth_rate_historic = pop_data.at[self.iso3, 'growth_rate_historic']
+                growth_rate_future = pop_data.at[self.iso3, 'growth_rate_future']
+                years = np.arange(MODEL_START_YEAR, MODEL_END_YEAR + 1)
+                self.waste_time_series = (
+                    pd.Series(intake_series, dtype=float).reindex(years).fillna(0.0)
+                )
+                waste_mass = self.waste_time_series
+                waste_per_capita = waste_mass * 1000 / population / 365
+                growth_already_applied = True
+                # Only labels the result here: growth is already in the series.
+                year_of_data_msw = canonical_row.get('incoming_waste_year')
+                if year_of_data_msw is None or pd.isna(year_of_data_msw):
+                    year_of_data_msw = general_reference_year
+            elif (time_series_rows is None) or isinstance(time_series_rows, pd.Series):
                 # Single row - use old method
                 year_of_data_msw = canonical_row['incoming_waste_year']
                 if np.isnan(year_of_data_msw):
