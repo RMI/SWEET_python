@@ -16,7 +16,7 @@ asyncpg==0.32.0
     # via -r requirements.in
 certifi==2026.11.20
     # via -r requirements.in
-fastapi==0.165.2
+fastapi==0.168.0
     # via -r requirements.in
 geographiclib==2.1
     # via geopy
