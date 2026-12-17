@@ -266,23 +266,21 @@ class WasteGeneratedDF(BaseModel):
 
         # By the population series when there is one, else the two rates
         # (growth_factors_for_years). A future rate of exactly 0.0 with no series
-        # means "no growth model".
-        if population_series is None and growth_rate_future == 0.0:
-            growth_factors = np.ones(len(years))
-        else:
-            growth_factors = growth_factors_for_years(
-                years, year_of_data_pop_baseline, growth_rate_historic, growth_rate_future,
-                population_series,
+        # means "no growth model": the site tool's -100% holds the waste flat.
+        def _factors(pivot):
+            if population_series is None and growth_rate_future == 0.0:
+                return np.ones(len(years))
+            return growth_factors_for_years(
+                years, pivot, growth_rate_historic, growth_rate_future, population_series,
             )
-        adjusted_data = waste_masses_df.multiply(growth_factors, axis=0)
 
-        # From implement_year on, the scenario pivots on its own year.
+        adjusted_data = waste_masses_df.multiply(_factors(year_of_data_pop_baseline), axis=0)
+
+        # From implement_year on, the scenario pivots on its own year, through the same
+        # guard. Before 2026-12-17 it skipped it, and 0.0 ** t sent the scenario's waste
+        # to 0 after its waste year and to infinity before it.
         if implement_year is not None:
-            growth_factors = growth_factors_for_years(
-                years, year_of_data_pop_scenario, growth_rate_historic, growth_rate_future,
-                population_series,
-            )
-            adjusted_data2 = waste_masses_df.multiply(growth_factors, axis=0)
+            adjusted_data2 = waste_masses_df.multiply(_factors(year_of_data_pop_scenario), axis=0)
             adjusted_data.loc[implement_year:] = adjusted_data2.loc[implement_year:]
 
         return cls(df=adjusted_data)
