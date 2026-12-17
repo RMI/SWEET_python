@@ -74,6 +74,16 @@ __all__ = [
 
 #: The diversion pathways `DivsDF` carries, in the order the mass flow reports.
 DIVERSION_PATHWAYS: tuple[str, ...] = ("compost", "anaerobic", "combustion", "recycling")
+#: What each pathway is called inside a sentence shown to a user: the advanced
+#: DST's diversion labels (WasteMAP's ``DIVERSION_LABELS``), lowercased. The
+#: ADST sends no combustion share (a city's incinerator is one of its sites
+#: there), so that name only reaches other callers of the API.
+PATHWAY_NAMES: Dict[str, str] = {
+    "compost": "composting",
+    "anaerobic": "anaerobic digestion",
+    "combustion": "incineration",
+    "recycling": "recycling",
+}
 SHARE_SUM_TOLERANCE = 0.02
 #: How far past a material's generated mass the diversion pathways may reach
 #: before ``over_diversion`` -- float noise, not a quantity of waste.
@@ -756,6 +766,55 @@ def _diverted_masses(
         anaerobic=div_dfs["anaerobic"],
         combustion=div_dfs["combustion"],
         recycling=div_dfs["recycling"],
+    )
+
+
+def _fits_as_generated(
+    fractions: pd.DataFrame,
+    total: pd.Series,
+    div_fracs: Dict[str, Dict[int, float]],
+    city: City,
+    years: pd.Index,
+    year: int,
+) -> bool:
+    """Whether the diversion shares fit the stream as generated in ``year``.
+
+    ``fractions`` and ``total`` are the stream before food waste prevention. The
+    shares are of whatever stream they are applied to, so the same shares divert
+    more tonnes here, but also find more food to take them from.
+    """
+    divs = _diverted_masses(fractions, total, div_fracs, city, years)
+    residual = fractions.mul(total, axis=0).sub(divs.sum(), fill_value=0.0)
+    return not bool((residual.loc[year] < -OVER_DIVERSION_TOLERANCE_TONS).any())
+
+
+def _over_diversion_message(
+    component: str, year: int, divs: DivsDF, blame_prevention: bool
+) -> str:
+    """The ``over_diversion`` refusal, as the advanced DST's user reads it.
+
+    When food waste prevention is why the diversions no longer fit (they fit the
+    city's waste without it), the message says so and names the diversions to
+    lower: the ones sending that waste type somewhere in ``year``. Lowering
+    any of them makes room, so they are joined with "or".
+    """
+    name = common.WASTE_COMPONENT_NAMES[component]
+    if not blame_prevention:
+        return f"More {name} would be sent to diversion in {year} than the city generates."
+    takers = [
+        PATHWAY_NAMES[pathway]
+        for pathway in DIVERSION_PATHWAYS
+        if component in getattr(divs, pathway).columns
+        and float(getattr(divs, pathway).loc[year, component]) > OVER_DIVERSION_TOLERANCE_TONS
+    ]
+    if len(takers) > 1:
+        lower = f"{', '.join(takers[:-1])} or {takers[-1]}"
+    else:
+        lower = takers[0] if takers else "diversion"
+    return (
+        f"More {name} would be sent to diversion in {year} than the city generates "
+        f"after food waste prevention. To prevent this much food waste, divert "
+        f"less to {lower}."
     )
 
 
@@ -2136,6 +2195,13 @@ def run_advanced_dst_city(
     prevented_baseline, prevented_scenario = common.variant_series(
         request.food_waste_prevention, years, implement_year, default=0.0
     )
+    # The stream as authored: the over-diversion refusal asks whether the
+    # diversions would have fitted it, to say whether prevention is why they
+    # no longer do.
+    authored = {
+        "baseline": (baseline_fractions, baseline_total),
+        "scenario": (scenario_fractions, scenario_total),
+    }
     baseline_fractions, baseline_total = _prevent_food_waste(
         baseline_fractions, baseline_total, prevented_baseline
     )
@@ -2175,21 +2241,31 @@ def run_advanced_dst_city(
     # waste type as the composition legend does and leaves the variant out. The
     # ADST sends the same per-year series on both halves, so the baseline always
     # trips first, even when the diversion that overreached is an intervention;
-    # "baseline" would point the user at the wrong thing. The year says when.
+    # "baseline" would point the user at the wrong thing. The year says when:
+    # the first year that overruns, which is the year of the edit that did it,
+    # rather than the year of the largest shortfall, which for a growing city
+    # is the model's last.
+    prevented = {"baseline": prevented_baseline, "scenario": prevented_scenario}
+    diversion = {"baseline": baseline_div, "scenario": scenario_div}
     net_masses: Dict[str, pd.DataFrame] = {}
     for label, wgen, divs in (
         ("baseline", wgen_baseline, divs_baseline),
         ("scenario", wgen_scenario, divs_scenario),
     ):
         residual = wgen.sub(divs.sum(), fill_value=0.0)
-        if (residual < -OVER_DIVERSION_TOLERANCE_TONS).to_numpy().any():
-            shortfall = residual.min()
-            component = str(shortfall.idxmin())
-            year = int(residual[component].idxmin())
+        overrun = (residual < -OVER_DIVERSION_TOLERANCE_TONS).any(axis=1)
+        if bool(overrun.any()):
+            year = int(overrun.idxmax())
+            component = str(residual.loc[year].idxmin())
+            # Before implement_year the scenario is the baseline, spliced above.
+            inputs = label if year >= implement_year else "baseline"
+            fractions, total = authored[inputs]
+            blame_prevention = float(prevented[inputs].loc[year]) > 0.0 and _fits_as_generated(
+                fractions, total, diversion[inputs], city, years, year
+            )
             raise CustomError(
                 "over_diversion",
-                f"More {common.WASTE_COMPONENT_NAMES[component]} would be sent to "
-                f"diversion in {year} than the city generates.",
+                _over_diversion_message(component, year, divs, blame_prevention),
             )
         net_masses[label] = residual
 

@@ -47,8 +47,12 @@ def _landfill():
 
 
 def _request(baseline_fractions=None, scenario_fractions=None,
-             baseline_diversion=None, scenario_diversion=None):
+             baseline_diversion=None, scenario_diversion=None,
+             prevention=None, tons=None):
+    """``prevention`` and ``tons`` map a year to a value, and like the ADST
+    send one series on both halves."""
     baseline_fractions = baseline_fractions or FOOD_PLASTIC_METAL
+    tons = tons or (lambda year: TOTAL_TONS)
     payload = dict(
         city_name="Limitsville",
         country="USA",
@@ -56,8 +60,8 @@ def _request(baseline_fractions=None, scenario_fractions=None,
         temperature=20.0,
         implement_year=IMPLEMENT_YEAR,
         waste_mass={
-            "baseline": {y: TOTAL_TONS for y in YEARS},
-            "scenario": {y: TOTAL_TONS for y in YEARS},
+            "baseline": {y: tons(y) for y in YEARS},
+            "scenario": {y: tons(y) for y in YEARS},
         },
         waste_fractions={
             "baseline": {y: baseline_fractions for y in YEARS},
@@ -79,6 +83,9 @@ def _request(baseline_fractions=None, scenario_fractions=None,
                 for p, v in (scenario_diversion or baseline_diversion or {}).items()
             },
         }
+    if prevention:
+        series = {y: prevention(y) for y in YEARS}
+        payload["food_waste_prevention"] = {"baseline": series, "scenario": series}
     return AdvancedDSTCityRequest(**payload)
 
 
@@ -206,6 +213,80 @@ def test_over_diversion_names_the_waste_type_in_words(fractions, name):
     assert excinfo.value.code == "over_diversion"
     assert excinfo.value.message == (
         f"More {name} would be sent to diversion in 2000 than the city generates."
+    )
+
+
+def _over_diversion_message(request) -> str:
+    with pytest.raises(CustomError) as excinfo:
+        run_advanced_dst_city(request)
+    assert excinfo.value.code == "over_diversion"
+    return excinfo.value.message
+
+
+def test_the_refusal_names_the_first_year_that_overruns():
+    """Not the year of the largest shortfall, which for a growing city is 2050
+    whatever the user changed. Compost takes all of the food from 2030."""
+    message = _over_diversion_message(
+        _request(
+            baseline_diversion={"compost": 0.1},
+            scenario_diversion={"compost": 0.25},
+            tons=lambda year: TOTAL_TONS * (1.0 + 0.02 * (year - 2000)),
+        ).model_copy(update={"implement_year": 2030})
+    )
+    assert message == (
+        "More food would be sent to diversion in 2030 than the city generates."
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Food waste prevention that leaves the diversions too little food
+# --------------------------------------------------------------------------- #
+def _prevent_from_2030(share):
+    return lambda year: share if year >= 2030 else 0.0
+
+
+def test_prevention_that_starves_composting_says_to_divert_less():
+    """Composting at its maximum (all of the food, 20% of the stream), then a
+    quarter of the food prevented from 2030. The 20% now asks 19,000 t of the
+    15,000 t of food left. The user's way out is to lower composting first."""
+    message = _over_diversion_message(
+        _request(baseline_diversion={"compost": 0.2}, prevention=_prevent_from_2030(0.25))
+    )
+    assert message == (
+        "More food would be sent to diversion in 2030 than the city generates "
+        "after food waste prevention. To prevent this much food waste, divert "
+        "less to composting."
+    )
+
+
+def test_prevention_names_every_diversion_taking_the_food():
+    message = _over_diversion_message(
+        _request(
+            baseline_diversion={"compost": 0.1, "anaerobic": 0.1, "recycling": 0.5},
+            prevention=_prevent_from_2030(0.25),
+        )
+    )
+    assert message.endswith(
+        "To prevent this much food waste, divert less to composting or anaerobic digestion."
+    )
+
+
+def test_prevention_is_not_blamed_for_diversions_that_never_fitted():
+    """Composting 30% of a stream that is 20% food fails with or without
+    prevention, so the message is the plain one, prevention or not."""
+    message = _over_diversion_message(
+        _request(baseline_diversion={"compost": 0.3}, prevention=lambda year: 0.1)
+    )
+    assert message == (
+        "More food would be sent to diversion in 2000 than the city generates."
+    )
+
+
+def test_prevention_below_the_cap_still_runs():
+    """Composting 15% of a 20%-food stream leaves room to prevent a quarter of
+    the food: 15,000 t of food, 14,250 t composted."""
+    run_advanced_dst_city(
+        _request(baseline_diversion={"compost": 0.15}, prevention=_prevent_from_2030(0.25))
     )
 
 
