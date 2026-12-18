@@ -41,8 +41,10 @@ live in a list, one dict per landfill:
   year in a published run (Climate TRACE). The baseline at that landfill is then
   scaled to it year by year, and the scenario by the same factors. A caller that
   sends its plan in both halves sends ``modelled_baseline_methane`` too, which the
-  plan-free run returned, so the factors are taken over the plan-free baseline. See
-  :class:`CityLandfillSpec` and ``_published_calibration``.
+  plan-free run returned, so the factors are taken over the plan-free baseline.
+  ``other_landfills`` may set both too: what the run publishes for the city's waste
+  that no listed landfill takes. See :class:`CityLandfillSpec`,
+  :class:`OtherLandfillsSpec` and ``_published_calibration``.
 
 Diversion math (without ``City``'s reject rates: see ``_diverted_masses``), the
 per-landfill split, and emissions aggregation mirror the tested ``City`` machinery (``_calculate_diverted_masses``,
@@ -335,6 +337,12 @@ class OtherLandfillsSpec(CityLandfillSpec):
     one has. Two fields are not taken. Other landfills accept waste in every
     model year, so they have no open or close years. They take only the city's
     own waste, so they have no gate total.
+
+    ``published_methane`` is what a run publishes for the city's waste at every
+    landfill the caller does not list, summed: for a city Climate TRACE models,
+    its methane at no known site plus its methane at the sites the caller leaves
+    out. Other landfills are then held to it as a listed landfill is. The
+    response's ``modelled_baseline_methane`` gives theirs last.
     """
 
     landfill_open_close: Optional[Variant[tuple[int, int]]] = Field(
@@ -356,11 +364,6 @@ class OtherLandfillsSpec(CityLandfillSpec):
             raise ValueError(
                 "other_landfills take no accepted_waste_mass: they take only the "
                 "city's own waste."
-            )
-        if self.published_methane is not None:
-            raise ValueError(
-                "other_landfills take no published_methane: they stand for every "
-                "landfill not listed, which no run publishes as one site."
             )
         return self
 
@@ -2324,7 +2327,8 @@ def run_advanced_dst_city(
 
     A request where any landfill sets ``published_methane`` carries a
     ``"modelled_baseline_methane"`` key: one entry per listed landfill in request
-    order, the tons of methane by year its published methane was set against
+    order, then other landfills' where the request has them, the tons of methane
+    by year its published methane was set against
     (``CityLandfillSpec.modelled_baseline_methane``), or ``None`` for a landfill
     without published methane. From a plan-free run it is the model's own
     baseline, which a caller sends back with its plan's runs.

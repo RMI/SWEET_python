@@ -13,7 +13,9 @@ Climate TRACE's satellite step scales a site. These tests pin that:
   waste at the site and the committed emissions are scaled by the same factors;
 * the first year of a site's waste, which this yearly model gives no methane, still
   gets the run's;
-* without the field nothing changes, and a negative value is refused.
+* without the field nothing changes, and a negative value is refused;
+* other landfills can be held too, to what the run publishes for the city's waste
+  no listed landfill takes (for Climate TRACE, its methane at no known site).
 """
 
 import numpy as np
@@ -384,8 +386,108 @@ def test_a_modelled_baseline_needs_published_methane():
         _request([spec])
 
 
-def test_other_landfills_take_no_published_methane():
-    other = _landfill(OPEN_DUMP, published=_constant(1.0))
+# ------------------------------------------------------------- other landfills
+
+
+def _with_other_landfills(published=None, basis=None) -> AdvancedDSTCityRequest:
+    """One listed landfill taking 60% of the city's waste, other landfills (an open
+    dump) the rest, optionally held to *published*."""
+    other = _landfill(OPEN_DUMP, published=published)
     other.pop("landfill_open_close")
-    with pytest.raises(ValidationError, match="other_landfills take no published_methane"):
+    if basis is not None:
+        other["modelled_baseline_methane"] = basis
+    mass = _constant(TOTAL_WASTE)
+    return AdvancedDSTCityRequest(
+        city_name="Publishedville",
+        precipitation=1200.0,
+        temperature=20.0,
+        implement_year=IMPLEMENT_YEAR,
+        waste_mass={"baseline": mass, "scenario": mass},
+        waste_fractions={"baseline": _constant(FRACTIONS), "scenario": _constant(FRACTIONS)},
+        landfills=[_landfill(LANDFILL, gas=0.0, scenario_gas=0.6)],
+        landfill_split_timeline={"baseline": _constant([0.6]), "scenario": _constant([0.6])},
+        other_landfills=other,
+        country="USA",
+    )
+
+
+def _run_other(published=None, basis=None):
+    return run_advanced_dst_city(
+        _with_other_landfills(published, basis),
+        with_site_emissions=True,
+        with_other_landfills_reasons=True,
+    )
+
+
+@pytest.fixture(scope="module")
+def other_plain():
+    return _run_other()
+
+
+@pytest.fixture(scope="module")
+def other_held(other_plain):
+    published = _published_like(_city_at(other_plain, "baseline", 1), 1.4)
+    return _run_other(published), published
+
+
+def test_other_landfills_can_be_held_to_a_published_run(other_plain, other_held):
+    result, published = other_held
+    city = _city_at(result, "baseline", 1)
+    np.testing.assert_allclose(
+        city.to_numpy(), pd.Series(published).reindex(city.index).to_numpy(), rtol=1e-9
+    )
+    # And the scenario by the same factors.
+    np.testing.assert_allclose(
+        _city_at(result, "scenario", 1).to_numpy(),
+        1.4 * _city_at(other_plain, "scenario", 1).to_numpy(),
+        rtol=1e-9,
+    )
+
+
+def test_holding_other_landfills_leaves_the_listed_landfill_as_modelled(other_plain, other_held):
+    result, _published = other_held
+    for half in ("baseline", "scenario"):
+        np.testing.assert_allclose(
+            _city_at(result, half, 0).to_numpy(),
+            _city_at(other_plain, half, 0).to_numpy(),
+            rtol=1e-12,
+        )
+
+
+def test_the_response_gives_other_landfills_basis_last(other_plain, other_held):
+    result, _published = other_held
+    listed, other = result["modelled_baseline_methane"]
+    assert listed is None
+    np.testing.assert_allclose(
+        other.to_numpy(), _city_at(other_plain, "baseline", 1).to_numpy(), rtol=1e-12
+    )
+
+
+def test_held_other_landfills_methane_by_reason_still_adds_up(other_held):
+    result, _published = other_held
+    for half in ("baseline", "scenario"):
+        own = result["site_emissions"][half][-1].city["total"]
+        by_reason = result["other_landfills"][half]["emissions"]
+        np.testing.assert_allclose(
+            by_reason.sum(axis=1).reindex(own.index), own, rtol=1e-9, atol=1e-9
+        )
+
+
+def test_a_plan_sent_back_with_other_landfills_basis_is_not_scaled_away(other_plain, other_held):
+    """As for a listed landfill: the plan-free basis keeps a plan in both halves."""
+    result, published = other_held
+    basis = {int(y): float(v) for y, v in result["modelled_baseline_methane"][1].items()}
+    run = _run_other(published, basis)
+    np.testing.assert_allclose(
+        _city_at(run, "baseline", 1).to_numpy(),
+        _city_at(result, "baseline", 1).to_numpy(),
+        rtol=1e-9,
+    )
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan")])
+def test_other_landfills_published_value_that_is_not_a_tonnage_is_refused(bad):
+    other = _landfill(OPEN_DUMP, published={2020: bad})
+    other.pop("landfill_open_close")
+    with pytest.raises(ValidationError, match="published_methane"):
         OtherLandfillsSpec(**other)
