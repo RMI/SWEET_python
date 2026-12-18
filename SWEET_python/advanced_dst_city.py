@@ -39,7 +39,9 @@ live in a list, one dict per landfill:
   :class:`OtherLandfillsSpec`.
 * a landfill may set ``published_methane``: what the city's waste there emits each
   year in a published run (Climate TRACE). The baseline at that landfill is then
-  scaled to it year by year, and the scenario by the same factors. See
+  scaled to it year by year, and the scenario by the same factors. A caller that
+  sends its plan in both halves sends ``modelled_baseline_methane`` too, which the
+  plan-free run returned, so the factors are taken over the plan-free baseline. See
   :class:`CityLandfillSpec` and ``_published_calibration``.
 
 Diversion math (without ``City``'s reject rates: see ``_diverted_masses``), the
@@ -256,13 +258,35 @@ class CityLandfillSpec(BaseModel):
         ),
     )
 
+    # decision: adst-baseline-matches-published-methane
+    modelled_baseline_methane: Optional[YearlyFloat] = Field(
+        None,
+        description=(
+            "Tons of methane the baseline's city stream at this site emits each "
+            "year with nothing planned, as this site's entry in the response's "
+            "`modelled_baseline_methane` gave it for the plan-free run. The "
+            "factors are then taken over this instead of over this request's own "
+            "baseline. Send it with a request that carries a plan in its baseline "
+            "half too (a caller that sends the same series in both halves): over "
+            "its own baseline, such a request would be scaled back to the "
+            "published run and lose its plan. A year missing from the map counts "
+            "as no methane. Needs `published_methane`."
+        ),
+    )
+
     @model_validator(mode="after")
     def _published_methane_is_tonnage(self) -> "CityLandfillSpec":
-        for year, tons in sorted((self.published_methane or {}).items()):
-            if tons is None or not (np.isfinite(tons) and tons >= 0):
-                raise ValueError(
-                    f"published_methane for {year} is {tons}; it must be 0 or more."
-                )
+        for name in ("published_methane", "modelled_baseline_methane"):
+            for year, tons in sorted((getattr(self, name) or {}).items()):
+                if tons is None or not (np.isfinite(tons) and tons >= 0):
+                    raise ValueError(
+                        f"{name} for {year} is {tons}; it must be 0 or more."
+                    )
+        if self.modelled_baseline_methane is not None and self.published_methane is None:
+            raise ValueError(
+                "modelled_baseline_methane is what published_methane is set "
+                "against, so it needs published_methane."
+            )
         return self
 
     @model_validator(mode="after")
@@ -332,6 +356,11 @@ class OtherLandfillsSpec(CityLandfillSpec):
             raise ValueError(
                 "other_landfills take no accepted_waste_mass: they take only the "
                 "city's own waste."
+            )
+        if self.published_methane is not None:
+            raise ValueError(
+                "other_landfills take no published_methane: they stand for every "
+                "landfill not listed, which no run publishes as one site."
             )
         return self
 
@@ -1872,18 +1901,39 @@ PUBLISHED_METHANE_FLOOR_TONS = 1e-9
 _METHANE_FRAMES: tuple[str, ...] = ("emissions", "ch4", "captured")
 
 
-# decision: adst-baseline-matches-published-methane
-def _published_calibration(
-    landfill, published: Dict[int, float]
-) -> Optional[_PublishedCalibration]:
-    """The factors that bring *landfill*'s methane to *published*, by year.
-
-    *landfill* is the baseline's city stream at the site, already run. ``None``
-    when it has no methane in any year, so there is nothing to scale.
-    """
+def _baseline_methane_tons(landfill) -> Optional[pd.Series]:
+    """Tons of methane by year the baseline's city stream at a site emits, as run:
+    what ``published_methane`` is set against. ``None`` for a landfill not run."""
     if landfill is None or landfill.emissions is None:
         return None
-    modelled = _m3_to_tons_ch4(landfill.emissions["total"]).astype(float)
+    return _m3_to_tons_ch4(landfill.emissions["total"]).astype(float)
+
+
+def _modelled_baseline(landfill, spec: "CityLandfillSpec") -> Optional[pd.Series]:
+    """What *spec*'s published methane is set against, by year: the request's
+    ``modelled_baseline_methane`` where it gives one, on the site's model years,
+    else the baseline's city stream at the site (*landfill*, already run)."""
+    own = _baseline_methane_tons(landfill)
+    if spec.modelled_baseline_methane is None or own is None:
+        return own
+    given = pd.Series(
+        {int(year): float(tons) for year, tons in spec.modelled_baseline_methane.items()},
+        dtype=float,
+    )
+    return given.reindex(own.index, fill_value=0.0)
+
+
+# decision: adst-baseline-matches-published-methane
+def _published_calibration(
+    modelled: Optional[pd.Series], published: Dict[int, float]
+) -> Optional[_PublishedCalibration]:
+    """The factors that bring methane *modelled* to *published*, by year.
+
+    *modelled* is tons by model year (``_modelled_baseline``). ``None`` when it has
+    no methane in any year, so there is nothing to scale.
+    """
+    if modelled is None:
+        return None
     years = modelled.index
     has_methane = modelled > PUBLISHED_METHANE_FLOOR_TONS
     if not bool(has_methane.any()):
@@ -2271,6 +2321,13 @@ def run_advanced_dst_city(
     and adds up to 1; ``emissions`` is in tons of methane and adds up to other
     landfills' own. ``None`` for a request without other landfills. See
     ``_other_landfills_by_reason``. Asking for it changes no emissions.
+
+    A request where any landfill sets ``published_methane`` carries a
+    ``"modelled_baseline_methane"`` key: one entry per listed landfill in request
+    order, the tons of methane by year its published methane was set against
+    (``CityLandfillSpec.modelled_baseline_methane``), or ``None`` for a landfill
+    without published methane. From a plan-free run it is the model's own
+    baseline, which a caller sends back with its plan's runs.
     """
     shares = (
         _split_with_other_landfills(request)[1]
@@ -2695,11 +2752,13 @@ def run_advanced_dst_city(
     # the methane budget and the committed and other-landfills reruns all then
     # carry the published run's numbers.
     # decision: adst-baseline-matches-published-methane
+    modelled_baselines: List[Optional[pd.Series]] = [None] * len(request.landfills)
     for index, spec in enumerate(request.landfills):
         if spec.published_methane is None:
             continue
+        modelled_baselines[index] = _modelled_baseline(baseline_landfills[index], spec)
         calibration = _published_calibration(
-            baseline_landfills[index], spec.published_methane
+            modelled_baselines[index], spec.published_methane
         )
         for landfill in (
             baseline_landfills[index],
@@ -2732,6 +2791,10 @@ def run_advanced_dst_city(
         "baseline": baseline_parameters.total_emissions,
         "scenario": scenario_parameters.total_emissions,
     }
+    if any(spec.published_methane is not None for spec in request.landfills):
+        # What each site's published methane was set against, in request order,
+        # for a caller to send back with a run whose baseline half carries a plan.
+        result["modelled_baseline_methane"] = modelled_baselines
     if with_site_emissions:
         result["site_emissions"] = {
             "baseline": [

@@ -21,7 +21,11 @@ import pandas as pd
 import pytest
 from pydantic import ValidationError
 
-from SWEET_python.advanced_dst_city import AdvancedDSTCityRequest, run_advanced_dst_city
+from SWEET_python.advanced_dst_city import (
+    AdvancedDSTCityRequest,
+    OtherLandfillsSpec,
+    run_advanced_dst_city,
+)
 
 YEARS = range(2000, 2051)
 FRACTIONS = [0.5, 0.1, 0.05, 0.1, 0.05, 0.1, 0.02, 0.03, 0.0, 0.05]  # sums to 1.0
@@ -274,3 +278,114 @@ def test_a_site_without_published_methane_keeps_its_model(plain):
 def test_a_published_value_that_is_not_a_tonnage_is_refused(bad):
     with pytest.raises(ValidationError, match="published_methane"):
         _request([_landfill(LANDFILL, published={2020: bad})])
+
+
+# ------------------------------------------------- a plan sent in both halves
+#
+# WasteMAP's advanced DST sends a plan as the same series in both halves of a
+# request, and runs the plan-free baseline as a request of its own. Set against its
+# own baseline half, such a request would be scaled back to the published run and
+# lose its plan, so it sends the plan-free run's ``modelled_baseline_methane`` back.
+
+
+def _bases(result) -> tuple:
+    return tuple(
+        None if series is None else {int(y): float(v) for y, v in series.items()}
+        for series in result["modelled_baseline_methane"]
+    )
+
+
+def _both_halves_sites(published=(None, None), bases=(None, None)):
+    """``_plain_sites`` with site 0's planned capture in both halves."""
+    planned = {y: (0.6 if y >= IMPLEMENT_YEAR else 0.0) for y in YEARS}
+    first = _landfill(LANDFILL, published=published[0])
+    first["gas_capture_efficiency"] = {"baseline": planned, "scenario": planned}
+    second = _landfill(OPEN_DUMP, published=published[1])
+    for spec, basis in zip((first, second), bases):
+        if basis is not None:
+            spec["modelled_baseline_methane"] = basis
+    return [first, second]
+
+
+def test_the_response_gives_what_each_site_was_set_against(plain, held):
+    result, _published = held
+    for index in (0, 1):
+        np.testing.assert_allclose(
+            result["modelled_baseline_methane"][index].to_numpy(),
+            _city_at(plain, "baseline", index).to_numpy(),
+            rtol=1e-12,
+        )
+
+
+def test_a_run_without_published_methane_returns_no_modelled_baseline(plain):
+    assert "modelled_baseline_methane" not in plain
+
+
+def test_a_plan_in_both_halves_moves_the_published_run_as_far_as_it_moves_the_model(held):
+    result, published = held
+    bases = _bases(result)
+    model_plan = _run(_both_halves_sites())
+    planned = _run(_both_halves_sites(published, bases))
+    for index in (0, 1):
+        model = _city_at(model_plan, "baseline", index)
+        basis = pd.Series(bases[index]).reindex(model.index)
+        target = pd.Series(published[index]).reindex(model.index)
+        live = basis > 0
+        np.testing.assert_allclose(
+            _city_at(planned, "baseline", index)[live].to_numpy(),
+            (target * model / basis)[live].to_numpy(),
+            rtol=1e-9,
+        )
+    # The planned capture still cuts site 0's methane below the published run.
+    assert _city_at(planned, "baseline", 0).loc[2040] < 0.9 * published[0][2040]
+    # And the site without a plan is the published run.
+    np.testing.assert_allclose(
+        _city_at(planned, "baseline", 1).to_numpy(),
+        pd.Series(published[1]).reindex(model.index).to_numpy(),
+        rtol=1e-9,
+        atol=1e-12,
+    )
+
+
+def test_without_the_plan_free_baseline_a_plan_in_both_halves_is_scaled_away(held):
+    """Why the field exists: set against its own baseline half, the plan disappears."""
+    _result, published = held
+    planned = _run(_both_halves_sites(published))
+    city = _city_at(planned, "baseline", 0)
+    np.testing.assert_allclose(
+        city.to_numpy(), pd.Series(published[0]).reindex(city.index).to_numpy(), rtol=1e-12, atol=1e-12
+    )
+
+
+def test_a_given_modelled_baseline_is_returned_and_a_missing_year_counts_as_none(held):
+    result, published = held
+    bases = _bases(result)
+    partial = {y: v for y, v in bases[0].items() if y <= 2040}
+    planned = _run(_both_halves_sites(published, (partial, bases[1])))
+    returned = planned["modelled_baseline_methane"][0]
+    np.testing.assert_allclose(
+        returned.loc[:2040].to_numpy(), pd.Series(partial).loc[2000:2040].to_numpy(), rtol=0, atol=0
+    )
+    assert (returned.loc[2041:] == 0).all()
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf")])
+def test_a_modelled_baseline_that_is_not_a_tonnage_is_refused(bad):
+    spec = _landfill(LANDFILL, published={2020: 1.0})
+    spec["modelled_baseline_methane"] = {2020: bad}
+    with pytest.raises(ValidationError, match="modelled_baseline_methane"):
+        _request([spec])
+
+
+def test_a_modelled_baseline_needs_published_methane():
+    spec = _landfill(LANDFILL)
+    spec["modelled_baseline_methane"] = {2020: 1.0}
+    with pytest.raises(ValidationError, match="needs published_methane"):
+        _request([spec])
+
+
+def test_other_landfills_take_no_published_methane():
+    other = _landfill(OPEN_DUMP, published=_constant(1.0))
+    other.pop("landfill_open_close")
+    with pytest.raises(ValidationError, match="other_landfills take no published_methane"):
+        OtherLandfillsSpec(**other)

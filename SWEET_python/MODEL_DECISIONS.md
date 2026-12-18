@@ -440,10 +440,10 @@ A city ADST site given a published run's methane is scaled to it each year, in b
 - **Kind:** method choice
 - **Why:** WasteMAP opens a city Climate TRACE models from the run's numbers. Re-modelling it with the tool's own parameters gave a different baseline from the map's.
 - **Paths:**
-  - `adst-city`: per site and year, on every methane figure at the site, from the baseline city stream's ratio. A year the model gives no methane borrows the nearest later year's.
+  - `adst-city`: per site and year, on every methane figure at the site, from the baseline city stream's ratio, or the plan-free run's for a plan sent in both halves (`modelled_baseline_methane`). A year without methane borrows the nearest later year's.
 - **Confidence:** medium
 - **Better:** Send the run's own model parameters, so the factor is only the satellite step's.
-- **Code:** `SWEET_python/advanced_dst_city.py` (3 places)
+- **Code:** `SWEET_python/advanced_dst_city.py` (4 places)
 - **Reviewed:** 2026-12-17
 
 ## Diversion
