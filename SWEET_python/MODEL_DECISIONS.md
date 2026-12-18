@@ -49,7 +49,7 @@ Where the code applies a decision, a one-line comment names it:
   | `custom-location` | `City.dst_baseline_blank` | WasteMAP's Custom Location |
   | `site-tool` | `City.sdst_v1_5`, `City.sdst_prepopulate` | WasteMAP's single-site tool |
   | `ct-site` | `City.site_only_estimate_trace`, `City.citysite_estimate_trace` | Climate TRACE's site estimates |
-  | `ct-city` | `no_known_site.methane_at_no_known_site` | Climate TRACE's linked cities: their waste at no known site |
+  | `ct-city` | `no_known_site.methane_at_no_known_site_by_type` | Climate TRACE's linked cities: their waste at no known site |
   | `adst-site` | `advanced_dst.run_advanced_dst` | the single-site advanced DST |
   | `adst-city` | `advanced_dst_city.run_advanced_dst_city` | WasteMAP's advanced DST |
 
@@ -443,7 +443,7 @@ A city's waste that reached no known site emits as at a site nobody recorded, wh
 - **Kind:** method choice
 - **Why:** The waste went somewhere. Dropping it understated the city, and a linked site cannot take methane it does not have. Hugh Runyan decided it on 2026-12-18.
 - **Paths:**
-  - `ct-city`: `no_known_site.methane_at_no_known_site`, open every model year, on the yearly engine. Climate TRACE sends the tonnes, the city's mix, climate, country and income group.
+  - `ct-city`: `no_known_site.methane_at_no_known_site_by_type`, open every model year, on the yearly engine, by waste type and in total. Climate TRACE sends the tonnes, the city's mix, climate, country and income group.
 - **Confidence:** low
 - **Better:** Find where the waste went: the dumps a city used before its linked sites opened, and the site it uses after they close.
 - **Code:** `SWEET_python/no_known_site.py`

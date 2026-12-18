@@ -8,9 +8,13 @@ import pandas as pd
 import pytest
 
 from SWEET_python import defaults_2019
-from SWEET_python.constants import MODEL_END_YEAR, MODEL_START_YEAR
+from SWEET_python.constants import DEGRADABLE_TYPES, MODEL_END_YEAR, MODEL_START_YEAR
 from SWEET_python.mcf import DUMPSITE_TYPE, LANDFILL_TYPE
-from SWEET_python.no_known_site import methane_at_no_known_site, site_type_index
+from SWEET_python.no_known_site import (
+    methane_at_no_known_site,
+    methane_at_no_known_site_by_type,
+    site_type_index,
+)
 
 MIX = {
     "food": 0.5, "green": 0.1, "wood": 0.05, "paper_cardboard": 0.1, "textiles": 0.05,
@@ -102,3 +106,34 @@ def test_more_food_decays_faster_and_wetter_climates_faster():
 def test_years_outside_the_model_and_blank_or_negative_tonnes_send_nothing():
     messy = {1960: 1e6, "2000": 1_000.0, 2001: None, 2002: -5.0, 2060: 1e6}
     pd.testing.assert_series_equal(_run(messy), _run({2000: 1_000.0}))
+
+
+def test_the_waste_types_add_up_to_the_total():
+    by_type = methane_at_no_known_site_by_type(
+        {1990: 50_000.0, 2005: 80_000.0}, iso3="BRA", income_id="UMC",
+        waste_fractions=MIX, temperature=22.0, precipitation=1200.0,
+    )
+    assert list(by_type.columns) == [*DEGRADABLE_TYPES, "total"]
+    assert list(by_type.index) == list(range(MODEL_START_YEAR, MODEL_END_YEAR + 1))
+    pd.testing.assert_series_equal(
+        by_type[list(DEGRADABLE_TYPES)].sum(axis=1), by_type["total"], check_names=False, rtol=1e-9
+    )
+    pd.testing.assert_series_equal(
+        by_type["total"], _run({1990: 50_000.0, 2005: 80_000.0}), check_names=False
+    )
+
+
+def test_a_food_only_mix_puts_all_the_methane_in_food():
+    by_type = methane_at_no_known_site_by_type(
+        {2000: 10_000.0}, iso3="BRA", waste_fractions={"food": 1.0},
+        temperature=22.0, precipitation=1200.0,
+    )
+    others = [w for w in DEGRADABLE_TYPES if w != "food"]
+    assert (by_type[others] == 0).all().all()
+    pd.testing.assert_series_equal(by_type["food"], by_type["total"], check_names=False)
+
+
+def test_no_waste_gives_zero_in_every_column():
+    by_type = methane_at_no_known_site_by_type({}, iso3="BRA")
+    assert list(by_type.columns) == [*DEGRADABLE_TYPES, "total"]
+    assert (by_type == 0).all().all()

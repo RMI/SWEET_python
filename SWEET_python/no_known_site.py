@@ -23,7 +23,9 @@ any such site:
 
 The site is open in every model year. The annual engine
 (:meth:`SWEET_python.model_v2.SWEET.estimate_emissions2`) runs it, with the
-waste deposited at mid-year.
+waste deposited at mid-year. :func:`methane_at_no_known_site_by_type` gives the
+methane of each degradable waste type and their total;
+:func:`methane_at_no_known_site` the total alone.
 """
 from __future__ import annotations
 
@@ -70,7 +72,63 @@ def _mix(waste_fractions: Optional[Mapping[str, float]], iso3: Optional[str]) ->
     return pd.Series({w: float(default.get(w, 0.0) or 0.0) for w in WASTE_TYPES}, dtype=float)
 
 
+#: The columns of :func:`methane_at_no_known_site_by_type`: each degradable waste
+#: type, then their sum.
+BY_TYPE_COLUMNS: tuple[str, ...] = (*DEGRADABLE_TYPES, "total")
+
+
 # decision: waste-at-no-known-site
+def methane_at_no_known_site_by_type(
+    tonnes_by_year: Mapping[int, float] | pd.Series,
+    *,
+    iso3: Optional[str],
+    income_id: Optional[str] = None,
+    waste_fractions: Optional[Mapping[str, float]] = None,
+    temperature: Optional[float] = None,
+    precipitation: Optional[float] = None,
+) -> pd.DataFrame:
+    """The methane, tonnes a year, of *tonnes_by_year* sent to a site nobody recorded.
+
+    One column for each degradable waste type (:data:`BY_TYPE_COLUMNS`), and
+    ``total``, their sum. The arguments are :func:`methane_at_no_known_site`'s.
+    """
+    years = pd.RangeIndex(MODEL_START_YEAR, MODEL_END_YEAR + 1)
+    tonnes = pd.to_numeric(pd.Series(tonnes_by_year, dtype=object), errors="coerce")
+    tonnes.index = pd.to_numeric(pd.Series(tonnes.index), errors="coerce").to_numpy()
+    tonnes = tonnes[tonnes.index.notna()]
+    tonnes.index = tonnes.index.astype(int)
+    tonnes = tonnes.groupby(level=0).sum().reindex(years).astype(float).fillna(0.0).clip(lower=0.0)
+    if not (tonnes > 0).any():
+        return pd.DataFrame(0.0, index=years, columns=list(BY_TYPE_COLUMNS))
+
+    mix = _mix(waste_fractions, iso3)
+    type_index = site_type_index(iso3, income_id)
+    fractions = pd.DataFrame([mix.to_numpy()] * len(years), index=years, columns=list(WASTE_TYPES))
+    # decision: decay-rate-from-climate
+    ks, _ = compute_singapore_k(fractions, temperature, precipitation, advanced_baseline=True)
+    components = WasteTypeSet(DEGRADABLE_TYPES)
+    landfill = {
+        "open_date": MODEL_START_YEAR,
+        "close_date": MODEL_END_YEAR,
+        "ks": {w: getattr(ks, w) for w in components},
+        "waste_mass_df": pd.DataFrame({w: tonnes * mix[w] for w in WASTE_TYPES}, index=years),
+        # decision: mcf-by-type-and-depth
+        "mcf": pd.Series(mcf_for_site(type_index, None), index=years),
+        "gas_capture_efficiency": pd.Series(0.0, index=years),
+        # decision: oxidation
+        "oxidation_factor": pd.Series(OX_NO_CAPTURE[SITE_TYPE_NAMES[type_index]], index=years),
+        "flaring": None,
+    }
+    model = SWEET(
+        city_instance_attrs={"components": components},
+        city_params_dict={"year_of_data_pop": None, "growth_rate_historic": None, "growth_rate_future": None},
+        landfill_instance_attrs=landfill,
+    )
+    _, emissions, _, _ = model.estimate_emissions2()
+    methane = emissions.reindex(index=years, columns=list(BY_TYPE_COLUMNS)).fillna(0.0)
+    return methane * CH4_DENSITY_KG_PER_M3 / 1000.0
+
+
 def methane_at_no_known_site(
     tonnes_by_year: Mapping[int, float] | pd.Series,
     *,
@@ -99,38 +157,11 @@ def methane_at_no_known_site(
         Tonnes of methane emitted in each model year, ``MODEL_START_YEAR`` to
         ``MODEL_END_YEAR``, after oxidation.
     """
-    years = pd.RangeIndex(MODEL_START_YEAR, MODEL_END_YEAR + 1)
-    tonnes = pd.to_numeric(pd.Series(tonnes_by_year, dtype=object), errors="coerce")
-    tonnes.index = pd.to_numeric(pd.Series(tonnes.index), errors="coerce").to_numpy()
-    tonnes = tonnes[tonnes.index.notna()]
-    tonnes.index = tonnes.index.astype(int)
-    tonnes = tonnes.groupby(level=0).sum().reindex(years).astype(float).fillna(0.0).clip(lower=0.0)
-    if not (tonnes > 0).any():
-        return pd.Series(0.0, index=years, name="ch4_metric_tonnes")
-
-    mix = _mix(waste_fractions, iso3)
-    type_index = site_type_index(iso3, income_id)
-    fractions = pd.DataFrame([mix.to_numpy()] * len(years), index=years, columns=list(WASTE_TYPES))
-    # decision: decay-rate-from-climate
-    ks, _ = compute_singapore_k(fractions, temperature, precipitation, advanced_baseline=True)
-    components = WasteTypeSet(DEGRADABLE_TYPES)
-    landfill = {
-        "open_date": MODEL_START_YEAR,
-        "close_date": MODEL_END_YEAR,
-        "ks": {w: getattr(ks, w) for w in components},
-        "waste_mass_df": pd.DataFrame({w: tonnes * mix[w] for w in WASTE_TYPES}, index=years),
-        # decision: mcf-by-type-and-depth
-        "mcf": pd.Series(mcf_for_site(type_index, None), index=years),
-        "gas_capture_efficiency": pd.Series(0.0, index=years),
-        # decision: oxidation
-        "oxidation_factor": pd.Series(OX_NO_CAPTURE[SITE_TYPE_NAMES[type_index]], index=years),
-        "flaring": None,
-    }
-    model = SWEET(
-        city_instance_attrs={"components": components},
-        city_params_dict={"year_of_data_pop": None, "growth_rate_historic": None, "growth_rate_future": None},
-        landfill_instance_attrs=landfill,
-    )
-    _, emissions, _, _ = model.estimate_emissions2()
-    methane = emissions["total"].reindex(years).fillna(0.0) * CH4_DENSITY_KG_PER_M3 / 1000.0
-    return methane.rename("ch4_metric_tonnes")
+    return methane_at_no_known_site_by_type(
+        tonnes_by_year,
+        iso3=iso3,
+        income_id=income_id,
+        waste_fractions=waste_fractions,
+        temperature=temperature,
+        precipitation=precipitation,
+    )["total"].rename("ch4_metric_tonnes")
