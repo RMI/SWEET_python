@@ -96,6 +96,7 @@ Where the code applies a decision, a one-line comment names it:
 | [`multi-city-site-split`](#multi-city-site-split) | Inputs | fallback | medium |
 | [`site-year-no-sender`](#site-year-no-sender) | Inputs | fallback | low |
 | [`adst-site-takes-no-more-than-its-total`](#adst-site-takes-no-more-than-its-total) | Inputs | method choice | medium |
+| [`adst-baseline-matches-published-methane`](#adst-baseline-matches-published-methane) | Inputs | method choice | medium |
 | [`combustion-reject`](#combustion-reject) | Diversion | fixed value | medium |
 | [`other-treatment-shares-landfilled`](#other-treatment-shares-landfilled) | Diversion | simplification | low |
 | [`diversion-defaults`](#diversion-defaults) | Diversion | fallback | low |
@@ -431,6 +432,19 @@ A site with a stated total takes no more of the city's waste than the total leav
 - **Better:** Send the city's excess to its other named sites with room, before other landfills.
 - **Code:** `SWEET_python/advanced_dst_city.py` (4 places)
 - **Reviewed:** 2026-12-08
+
+### `adst-baseline-matches-published-methane`
+
+A city ADST site given a published run's methane is scaled to it each year, in both variants, so the baseline is the run and a scenario moves it as the model moves.
+
+- **Kind:** method choice
+- **Why:** WasteMAP opens a city Climate TRACE models from the run's numbers. Re-modelling it with the tool's own parameters gave a different baseline from the map's.
+- **Paths:**
+  - `adst-city`: per site and year, on every methane figure at the site, from the baseline city stream's ratio. A year the model gives no methane borrows the nearest later year's.
+- **Confidence:** medium
+- **Better:** Send the run's own model parameters, so the factor is only the satellite step's.
+- **Code:** `SWEET_python/advanced_dst_city.py` (3 places)
+- **Reviewed:** 2026-12-17
 
 ## Diversion
 
