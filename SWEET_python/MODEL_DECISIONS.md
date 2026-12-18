@@ -49,6 +49,7 @@ Where the code applies a decision, a one-line comment names it:
   | `custom-location` | `City.dst_baseline_blank` | WasteMAP's Custom Location |
   | `site-tool` | `City.sdst_v1_5`, `City.sdst_prepopulate` | WasteMAP's single-site tool |
   | `ct-site` | `City.site_only_estimate_trace`, `City.citysite_estimate_trace` | Climate TRACE's site estimates |
+  | `ct-city` | `no_known_site.methane_at_no_known_site` | Climate TRACE's linked cities: their waste at no known site |
   | `adst-site` | `advanced_dst.run_advanced_dst` | the single-site advanced DST |
   | `adst-city` | `advanced_dst_city.run_advanced_dst_city` | WasteMAP's advanced DST |
 
@@ -96,6 +97,7 @@ Where the code applies a decision, a one-line comment names it:
 | [`multi-city-site-split`](#multi-city-site-split) | Inputs | fallback | medium |
 | [`site-year-no-sender`](#site-year-no-sender) | Inputs | fallback | low |
 | [`cities-set-site-intake`](#cities-set-site-intake) | Inputs | method choice | medium |
+| [`waste-at-no-known-site`](#waste-at-no-known-site) | Inputs | method choice | low |
 | [`combustion-reject`](#combustion-reject) | Diversion | fixed value | medium |
 | [`other-treatment-shares-landfilled`](#other-treatment-shares-landfilled) | Diversion | simplification | low |
 | [`diversion-defaults`](#diversion-defaults) | Diversion | fallback | low |
@@ -181,10 +183,11 @@ A site or city with no recorded type is assumed a sanitary landfill or an open d
   - `ct-site`: Climate TRACE fills the type before the call, with its own income groups; SWEET applies the rule again to a blank type.
   - `city-model`, `custom-location`: only for a city with no split of its own, after IPCC 2019's country and then regional open-dump/landfill fractions (Tables 2A.1, 2.1).
   - `site-tool`: the prefill applies it to a location or a blank type, and makes an unrecognised type a dumpsite; the run takes the type it is given.
+  - `ct-city`: always, with the caller's income group, for a city's waste at no known site (`waste-at-no-known-site`).
 - **Confidence:** low
 - **Better:** Classify each site from its area, intake or imagery, not its country's income, and use one fallback order on every path.
 - **Value:** `SWEET_python.site_type_defaults`: `LANDFILL_DEFAULT_COUNTRIES`, `DUMPSITE_COUNTRIES`, `LANDFILL_DEFAULT_REGIONS`
-- **Code:** `SWEET_python/site_type_defaults.py`
+- **Code:** `SWEET_python/site_type_defaults.py`, `SWEET_python/no_known_site.py`
 - **Reviewed:** 2026-10-29
 
 ### `waste-composition`
@@ -202,10 +205,11 @@ A site or city with no usable composition takes its country's mix, else its regi
   - `city-model`: the city's reported mix, unless all blank or summing outside 0.98–1.02 (partial blanks become 0). The city DST baseline renormalises its published mix and never falls back.
   - `site-tool`: the caller's mix, except over the years a Climate TRACE series covers, which keep that series' mix (or split a total by the caller's). The location prefill uses `country`, else `region`.
   - `adst-site`, `adst-city`: the caller's mix, which may change by year.
+  - `ct-city`: the city's mix as the caller gives it; all blank, `country`, else `region`.
 - **Confidence:** medium
 - **Better:** Use a site's own composition when reported (Climate TRACE issue #146), else its linked city's mix, and let the mix change over time. Give `city-model` a generated mix and `ct-site` and `site-tool` a disposed one; `defaults_2019` keeps both apart.
 - **Value:** `SWEET_python.defaults_2019`: `WASTE_FRACTIONS_COUNTRY` (with `WASTE_FRACTIONS_COUNTRY_ADDED` for countries IPCC lacks), `WASTE_FRACTION_DEFAULTS`
-- **Code:** `SWEET_python/defaults_2019.py`, `SWEET_python/city_params.py`
+- **Code:** `SWEET_python/defaults_2019.py`, `SWEET_python/city_params.py`, `SWEET_python/no_known_site.py`
 - **Reviewed:** 2026-10-22
 
 ### `composition-after-diversion`
@@ -432,6 +436,19 @@ A Climate TRACE site whose rows carry the tonnes each linked city sends it, by y
 - **Code:** `SWEET_python/city_params.py` (3 places)
 - **Reviewed:** 2026-12-17
 
+### `waste-at-no-known-site`
+
+A city's waste that reached no known site emits as at a site nobody recorded, where the city is: the country's default type, no gas capture, and the city's mix and climate.
+
+- **Kind:** method choice
+- **Why:** The waste went somewhere. Dropping it understated the city, and a linked site cannot take methane it does not have. Hugh Runyan decided it on 2026-12-18.
+- **Paths:**
+  - `ct-city`: `no_known_site.methane_at_no_known_site`, open every model year, on the yearly engine. Climate TRACE sends the tonnes, the city's mix, climate, country and income group.
+- **Confidence:** low
+- **Better:** Find where the waste went: the dumps a city used before its linked sites opened, and the site it uses after they close.
+- **Code:** `SWEET_python/no_known_site.py`
+- **Reviewed:** 2026-12-18
+
 ## Diversion
 
 ### `combustion-reject`
@@ -582,10 +599,11 @@ MCF is 1.0 at a sanitary landfill and 0.6 at either kind of dump. A dump with a 
   - `ct-site`, `site-tool`, `adst-site`, `adst-city`: by type and the depth given. Climate TRACE sends 10 m, 2 m or none.
   - `city-model`, `city-dst-scenario`: `MCF_MANAGED_ANAEROBIC` for the two landfill buckets. Both dump buckets go through `mcf_for_site` with the city's `dump_depth`, unknown unless the caller gives one, as WasteMAP does for a city whose dump is one recorded site.
   - `custom-location`: the same, never with a depth.
+  - `ct-city`: by the type `site-type-fill` gives, never with a depth.
 - **Confidence:** medium
 - **Better:** Record depth at dumps.
 - **Value:** `SWEET_python.mcf`: `MCF_BY_TYPE`, `DEEP_SITE_DEPTH_M`
-- **Code:** `SWEET_python/mcf.py`, `SWEET_python/city_params.py`
+- **Code:** `SWEET_python/mcf.py`, `SWEET_python/city_params.py`, `SWEET_python/no_known_site.py`
 - **Reviewed:** 2026-12-09
 
 ### `mcf-by-emission-year`
@@ -612,13 +630,14 @@ Each site or city gets one decay rate from its temperature, rainfall and waste m
   - `city-model`, `custom-location`: the waste mix in 2025.
   - `city-dst-scenario`: keeps the baseline's rate, even when the scenario changes the mix.
   - `ct-site`: the waste mix in 2000.
+  - `ct-city`: the city's mix in 2000, with its temperature and precipitation.
   - `adst-site`: the mix at the implement year, the scenario's own after it. A typed `k_override` replaces the rate and is not floored.
   - `adst-city`: one city-wide rate from the mix at the implement year, for every landfill.
   - `site-tool`: takes the caller's rate, not floored; its prefill computes one from the mix in 2000.
 - **Confidence:** medium
 - **Better:** Use a separate rate for each waste type, as the IPCC model does, and one rule for which year's mix to use.
 - **Value:** `SWEET_python.singapore_k.singapore_k`: `K_MIN_PER_YEAR`, `MOISTURE_FACTOR_BANDS`, `LANDFILL_T_OPT_C`
-- **Code:** `SWEET_python/singapore_k/singapore_k.py`
+- **Code:** `SWEET_python/singapore_k/singapore_k.py`, `SWEET_python/no_known_site.py`
 - **Reviewed:** 2026-10-22
 
 ### `methane-potential-by-waste-type`
@@ -650,10 +669,11 @@ A site's oxidation is its reported value by year, else a default set by its type
   - `site-tool`: a nonzero user value, else `type-default` chosen by an efficiency above 0. A dump upgraded to a landfill with capture gets 0.18; biocover sets a floor.
   - `adst-site`, `adst-city`: `type-default` chosen by an efficiency above 0, an upgraded dump 0.18, with biocover's floor.
   - `city-model`, `city-dst-scenario`, `custom-location`: `type-default`, chosen by disposal bucket.
+  - `ct-city`: `type-default` without capture.
 - **Confidence:** medium
 - **Better:** Choose the default the same way on every path, and let the city tools use reported values.
 - **Value:** `SWEET_python.oxidation`: `OX_NO_CAPTURE`, `OX_WITH_CAPTURE`, `OX_REMEDIATED_TO_LANDFILL`; Climate TRACE reads them as `defaults_2019.oxidation_factor`
-- **Code:** `SWEET_python/city_params.py` (2 places)
+- **Code:** `SWEET_python/city_params.py` (2 places), `SWEET_python/no_known_site.py`
 - **Reviewed:** 2026-10-22
 
 ### `gas-capture-efficiency`
