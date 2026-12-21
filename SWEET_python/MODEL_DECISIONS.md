@@ -125,9 +125,9 @@ the unknown close year (see `flaring-uniform`, `gas-capture-efficiency`, `missin
 `intake-through-close-year`).
 
 - **Decay rate** (`decay-rate-from-climate`): the waste mix is sampled in 2025 (city paths), 2000
-  (`ct-site`, the site tool's prefill) or the implement year (advanced DST). Rubber counts as
-  non-degradable on the city paths and the advanced DST, and is left out of the mix altogether in
-  the 2000 sample. A typed rate skips the 0.04 floor.
+  (`ct-site`, the site tool's prefill) or the implement year (advanced DST). A typed rate skips the
+  0.04 floor. Rubber counts as non-degradable on every path; until 2026-12-17 the 2000 sample left
+  it out of the mix.
 - **First year** (`waste-before-1970-is-zero`): `ct-site` and the city paths start in 1970; the site
   tool and both advanced DST engines model back to 1950. A site opened before 1970 gets earlier
   waste in the site tool unless its caller raises the opening year first.
