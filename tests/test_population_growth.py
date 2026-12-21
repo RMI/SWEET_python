@@ -150,7 +150,7 @@ def test_the_city_scenario_grows_as_its_baseline_does():
 # --- the site tool -------------------------------------------------------------
 
 
-def _custom_site(growth_rate_override):
+def _custom_site(growth_rate_override, which="baseline"):
     years = pd.Index(range(OPEN_YEAR, MODEL_YEAR_MAX + 1))
     fractions = pd.DataFrame([BASELINE_FRACTIONS] * len(years), index=years, columns=COMPONENT_ORDER, dtype=float)
     year = Variant[int](baseline=2025, scenario=2025)
@@ -190,7 +190,8 @@ def _custom_site(growth_rate_override):
         growth_rate_override=growth_rate_override,
         country_growth_defaults=[1.0, 1.0],
     )
-    deposits = city.baseline_parameters.landfills[0].waste_mass_df
+    params = city.baseline_parameters if which == "baseline" else city.scenario_parameters[0]
+    deposits = params.landfills[0].waste_mass_df
     return deposits.sum(axis=1)
 
 
@@ -206,6 +207,25 @@ def test_a_custom_site_with_no_rate_grows_with_its_country():
 def test_a_typed_rate_is_compounded_as_before():
     deposits = _custom_site(0.02)
     assert deposits.loc[2035] == pytest.approx(10000.0 * 1.02**10)
+
+
+@pytest.mark.parametrize("which", ["baseline", "scenario"])
+def test_a_rate_of_minus_100_percent_holds_the_waste_flat(which):
+    """The scenario pivots on its own year from implement_year on, and that pivot used
+    to skip the "no growth" guard: 0.0 ** t sent its waste to 0 after the waste year
+    and to infinity before it."""
+    deposits = _custom_site(-1.0, which)
+    open_years = list(range(OPEN_YEAR, CLOSE_YEAR))
+    assert np.isfinite(deposits.loc[open_years]).all()
+    assert np.allclose(deposits.loc[open_years].to_numpy(), 10000.0)
+
+
+@pytest.mark.parametrize("builder", ["create_advanced", "create_advanced_2"])
+def test_a_zero_multiplier_holds_both_pivots_flat(builder):
+    years = np.arange(1970, 2051)
+    args = (_masses(years), 1970, 2050, 2025) + (() if builder == "create_advanced" else (2035,))
+    grown = getattr(WasteGeneratedDF, builder)(*args, 0.0, 0.0, implement_year=2030).df
+    assert np.array_equal(grown["food"].to_numpy(), np.full(len(years), 10.0))
 
 
 # --- review fixes --------------------------------------------------------------
