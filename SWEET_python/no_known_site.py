@@ -54,6 +54,13 @@ def site_type_index(iso3: Optional[str], income_id: Optional[str] = None) -> int
     return LANDFILL_TYPE if site_type_defaults.landfill_is_default(iso3, income_id) else DUMPSITE_TYPE
 
 
+def _country_code(iso3: Optional[str]) -> Optional[str]:
+    """*iso3* as SWEET's country tables key it, upper case and trimmed; ``None`` if blank."""
+    if iso3 is None or (not isinstance(iso3, str) and pd.isna(iso3)):
+        return None
+    return str(iso3).strip().upper() or None
+
+
 def _mix(waste_fractions: Optional[Mapping[str, float]], iso3: Optional[str]) -> pd.Series:
     """The waste mix over the ten waste types, summing to 1.
 
@@ -92,6 +99,8 @@ def methane_at_no_known_site_by_type(
     One column for each degradable waste type (:data:`BY_TYPE_COLUMNS`), and
     ``total``, their sum. The arguments are :func:`methane_at_no_known_site`'s.
     """
+    # One spelling of the country for every lookup below: type, region and mix.
+    iso3 = _country_code(iso3)
     years = pd.RangeIndex(MODEL_START_YEAR, MODEL_END_YEAR + 1)
     tonnes = pd.to_numeric(pd.Series(tonnes_by_year, dtype=object), errors="coerce")
     tonnes.index = pd.to_numeric(pd.Series(tonnes.index), errors="coerce").to_numpy()
@@ -143,7 +152,8 @@ def methane_at_no_known_site(
     Args:
         tonnes_by_year: The waste that reached no known site, tonnes by year. A year
             not given, blank or negative sends nothing.
-        iso3: The city's country, ISO 3166 alpha-3. It sets the site type.
+        iso3: The city's country, ISO 3166 alpha-3, in either case. It sets the site
+            type, and the mix when *waste_fractions* is blank.
         income_id: The country's World Bank income group, as the caller holds it
             (``site_type_defaults.landfill_is_default``).
         waste_fractions: The city's waste mix, waste type to share; the country's

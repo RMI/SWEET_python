@@ -95,6 +95,15 @@ def test_a_blank_mix_takes_the_country_default():
     )
 
 
+@pytest.mark.parametrize("iso3", ["bra", " Bra "])
+def test_the_country_is_read_in_either_case_for_its_type_and_its_mix(iso3):
+    tonnes = {year: 1_000.0 for year in range(2000, 2020)}
+    pd.testing.assert_series_equal(
+        _run(tonnes, iso3=iso3, waste_fractions=None),
+        _run(tonnes, iso3="BRA", waste_fractions=None),
+    )
+
+
 def test_more_food_decays_faster_and_wetter_climates_faster():
     tonnes = {2000: 100_000.0}
     dry = _run(tonnes, precipitation=300.0)
