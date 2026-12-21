@@ -257,11 +257,14 @@ def _compute_kc(waste_fractions, lookup_array, advanced_baseline, advanced_dst,
         bs = {}
         bf = {}
 
+        # Rubber is non-degradable here as on every other path. Until 2026-12-17 this
+        # branch, the one Climate TRACE's sites take, left it out of the mix altogether.
         nb = (
             waste_fractions.at[2000, "metal"]
             + waste_fractions.at[2000, "glass"]
             + waste_fractions.at[2000, "plastic"]
             + waste_fractions.at[2000, "other"]
+            + waste_fractions.at[2000, "rubber"]
         )
         bs = (
             waste_fractions.at[2000, "wood"]

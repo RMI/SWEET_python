@@ -104,7 +104,7 @@ Where the code applies a decision, a one-line comment names it:
 | [`city-treatment-buckets`](#city-treatment-buckets) | Diversion | method choice | low |
 | [`diversion-eligibility`](#diversion-eligibility) | Diversion | fixed value | medium |
 | [`diversion-rejects`](#diversion-rejects) | Diversion | fixed value | low |
-| [`diversion-emission-factors`](#diversion-emission-factors) | Diversion | fixed value | low |
+| [`diversion-emission-factors`](#diversion-emission-factors) | Diversion | fixed value | medium |
 | [`diversion-split`](#diversion-split) | Diversion | method choice | medium |
 | [`food-waste-prevention`](#food-waste-prevention) | Diversion | method choice | medium |
 | [`mcf-by-type-and-depth`](#mcf-by-type-and-depth) | Decay model | fixed value | medium |
@@ -128,9 +128,9 @@ the unknown close year (see `flaring-uniform`, `gas-capture-efficiency`, `missin
 `intake-through-close-year`).
 
 - **Decay rate** (`decay-rate-from-climate`): the waste mix is sampled in 2025 (city paths), 2000
-  (`ct-site`, the site tool's prefill) or the implement year (advanced DST). Rubber counts as
-  non-degradable on the city paths and the advanced DST, and is left out of the mix altogether in
-  the 2000 sample. A typed rate skips the 0.04 floor.
+  (`ct-site`, the site tool's prefill) or the implement year (advanced DST). A typed rate skips the
+  0.04 floor. Rubber counts as non-degradable on every path; until 2026-12-17 the 2000 sample left
+  it out of the mix.
 - **First year** (`waste-before-1970-is-zero`): `ct-site` and the city paths start in 1970; the site
   tool and both advanced DST engines model back to 1950. A site opened before 1970 gets earlier
   waste in the site tool unless its caller raises the opening year first.
@@ -259,7 +259,6 @@ Waste grows with the country's UN population each year. A city or Climate TRACE 
   - `ct-site`: `un-city-series` when the row carries a city, else the country series Climate TRACE hands in, gaps held at the nearest year, else its rates. An anchor year outside 1970–2050 takes the rates.
 - **Confidence:** medium
 - **Better:** Use one fallback on every path, and a UN city series for every listed city, not two rates for the ones the caller leaves unmatched.
-- **Known problem:** in `site-tool`, a −100% rate holds only the baseline flat; the scenario's waste goes to zero or infinity, because its growth factors skip the zero-rate guard.
 - **Value:** `SWEET_python/pops_yearly.csv`; `city_params`: `UN_LISTED_CITY_MIN_POPULATION`, `PLAUSIBLE_CITY_GROWTH`, `FALLBACK_GROWTH_RATE_HISTORIC`, `FALLBACK_GROWTH_RATE_FUTURE`
 - **Code:** `SWEET_python/class_defs.py`, `SWEET_python/city_params.py`, `SWEET_python/population.py`
 - **Reviewed:** 2026-12-08
@@ -547,17 +546,17 @@ Part of what is sent to composting or recycling goes back to landfill as its own
 
 ### `diversion-emission-factors`
 
-Composting emits a CO2e factor per tonne of food and green waste, turned into methane with a GWP of 28. Digestion emits 0.26 kg of methane per short ton; recycling and incineration emit none.
+Composting emits 3.09 kg of methane per tonne of food waste and 4.41 per tonne of green waste. Digestion emits 0.26 kg per short ton; recycling and incineration emit none.
 
 - **Kind:** fixed value
-- **Why:** The compost factor comes from EPA WARM via the SWEET spreadsheet. The spreadsheet notes that digestion's leaves out plant leakage.
+- **Why:** The compost factors are current EPA WARM's (v16, 2023), measured at well-managed windrows; digestion's is the SWEET spreadsheet's, which notes it leaves out plant leakage.
 - **Paths:**
-  - `city-model`, `city-dst-scenario`, `custom-location`, `adst-city`: composting and digestion emissions. Everywhere else ×28 and ÷28 cancel.
-- **Confidence:** low
-- **Better:** Use a sourced composting factor; IPCC 2006's 4 kg of methane per tonne is at least ten times SWEET's. Add digestion leakage. GWP 28 is AR5's; Climate TRACE publishes with AR6's.
-- **Value:** `SWEET_python.defaults_2019`: `compost_emission_factor`, `MEF_ANAEROBIC`; `SWEET_python.constants.GWP100_CH4`
+  - `city-model`, `city-dst-scenario`, `custom-location`, `adst-city`: composting and digestion emissions. Elsewhere the GWP multiplies and divides out.
+- **Confidence:** medium
+- **Better:** Add digestion leakage. Let a poorly managed composting site take a higher factor; IPCC 2006's default is 4 kg per tonne, with a range up to 8.
+- **Value:** `SWEET_python.defaults_2019`: `COMPOST_CH4_FOOD`, `COMPOST_CH4_GREEN` (WARM v16 Exhibit 4-3: 0.07 and 0.10 MTCO2E per short ton at WARM's GWP of 25), `MEF_ANAEROBIC`. `SWEET_python.constants.GWP100_CH4` is 27, AR6's biogenic value, as in the SWEET 5.0 workbook and Climate TRACE. Through `sweet/2026.12.4` composting took the workbook's 0.0055 and 0.0139 MTCO2E (about 0.15 and 0.38 kg CH4/t) and GWP was AR5's 28.
 - **Code:** `SWEET_python/city_params.py`, `SWEET_python/defaults_2019.py`
-- **Reviewed:** 2026-10-23
+- **Reviewed:** 2026-12-17
 
 ### `diversion-split`
 
@@ -663,18 +662,18 @@ A site's oxidation is its reported value by year, else a default set by its type
 - **Why:** Oxidation is rarely reported, and cover quality tends to follow site type and gas management.
 - **Options, best first:**
   1. `reported`: the reported or user-stated value.
-  2. `type-default`: without capture 0.10, 0.05 and 0 for sanitary, controlled dump and dumpsite. With capture 0.22, 0.10 and 0.
+  2. `type-default`: without capture 0.10, 0.05 and 0 for sanitary, controlled dump and dumpsite. With capture 0.22, 0.095 and 0, the SWEET 5.0 workbook's values.
 - **Paths:**
   - `ct-site`: `reported` by year, else `type-default` chosen by Climate TRACE's capture-system flag.
-  - `site-tool`: a nonzero user value, else `type-default` chosen by an efficiency above 0. A dump upgraded to a landfill with capture gets 0.18; biocover sets a floor.
-  - `adst-site`, `adst-city`: `type-default` chosen by an efficiency above 0, an upgraded dump 0.18, with biocover's floor.
+  - `site-tool`: a nonzero user value, else `type-default` chosen by an efficiency above 0. A dump upgraded to a landfill with capture gets 0.175; biocover sets a floor.
+  - `adst-site`, `adst-city`: `type-default` chosen by an efficiency above 0, an upgraded dump 0.175, with biocover's floor.
   - `city-model`, `city-dst-scenario`, `custom-location`: `type-default`, chosen by disposal bucket.
   - `ct-city`: `type-default` without capture.
 - **Confidence:** medium
 - **Better:** Choose the default the same way on every path, and let the city tools use reported values.
-- **Value:** `SWEET_python.oxidation`: `OX_NO_CAPTURE`, `OX_WITH_CAPTURE`, `OX_REMEDIATED_TO_LANDFILL`; Climate TRACE reads them as `defaults_2019.oxidation_factor`
+- **Value:** `SWEET_python.oxidation`: `OX_NO_CAPTURE`, `OX_WITH_CAPTURE`, `OX_REMEDIATED_TO_LANDFILL`; Climate TRACE reads them as `defaults_2019.oxidation_factor`. From the SWEET 5.0 workbook (Default Values, Methane Oxidation in Cover Soils; IPCC 2006, SCS Engineers 2009). Through `sweet/2026.12.4` the controlled dump with capture was 0.10 and the upgraded dump 0.18, rounded from the workbook's 0.095 and 0.175.
 - **Code:** `SWEET_python/city_params.py` (2 places), `SWEET_python/no_known_site.py`
-- **Reviewed:** 2026-10-22
+- **Reviewed:** 2026-12-17
 
 ### `gas-capture-efficiency`
 

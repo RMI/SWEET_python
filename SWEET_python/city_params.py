@@ -5906,7 +5906,7 @@ class City:
         # Two units on purpose, as in the SWEET Excel: mef_compost is already
         # t CO2e per tonne (see advanced_dst_city._mef_compost), mef_anaerobic is
         # t CH4 per tonne and takes the GWP here. sum_landfill_emissions divides
-        # the total by 28, so both come out as methane.
+        # the total by GWP100_CH4, so both come out as methane.
         compost_emissions = parameters.divs_df.compost * parameters.mef_compost
         anaerobic_emissions = (
             parameters.divs_df.anaerobic
@@ -9050,7 +9050,8 @@ class City:
         gas_eff["scenario"] = _efficiency("scenario", old_lf_type, new_lf_type)
 
         # Oxidation follows capture: the with-capture value for a site capturing
-        # anything, and for a dump upgraded to a landfill with capture, 0.18.
+        # anything, and for a dump upgraded to a landfill with capture,
+        # oxidation.OX_REMEDIATED_TO_LANDFILL (0.175).
         ox_value["baseline"] = self.ox_options[
             "ox_cap" if gas_eff["baseline"] != 0 else "ox_nocap"
         ][landfill_types[old_lf_type]]
@@ -9369,12 +9370,6 @@ class City:
         city_params_dict = self.update_cityparams_dict(scenario_parameters)
         # MCF by landfill type index; see SWEET_python.mcf. A depth of None
         # means the DST caller had no answer, and keeps the uncategorised value.
-        # mcfs['ameliorated'] = {}
-        # mcf_options['not_ameliorated'] = {}
-        # mcfs['ameliorated']['gas_capture'] = [0.18, 0, 0]
-        # mcfs['ameliorated']['no_gas_capture'] = [0.1, 0, 0]
-        # mcf_options['not_ameliorated']['gas_capture'] = [0.22, 0.1, 0]
-        # mcf_options['not_ameliorated']['no_gas_capture'] = [0.1, 0.05, 0]
         gas_capture_efficiencies = {}
         gas_capture_efficiencies["ameliorated"] = list(
             gas_capture.REMEDIATED_CAPTURE_EFFICIENCY_BY_TYPE

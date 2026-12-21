@@ -280,9 +280,9 @@ def _mass_flow(
 def _mef_compost(fractions_df: pd.DataFrame, ref_year: int) -> float:
     """Per-city compost emission factor, from food/green share at the reference year.
 
-    In **t CO2e per tonne composted** — not methane — which is why
-    `City.estimate_diversion_emissions` adds it without the x28 it gives
-    anaerobic digestion, and `City.sum_landfill_emissions` divides the sum by 28.
+    In **t CO2e per tonne composted** at `GWP100_CH4` — not methane — which is why
+    `City.estimate_diversion_emissions` adds it without the GWP it gives
+    anaerobic digestion, and `City.sum_landfill_emissions` divides the sum by it.
     `defaults_2019.compost_emission_factor`, the one the city paths use, which
     says where each number comes from.
     """
