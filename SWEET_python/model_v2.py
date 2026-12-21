@@ -43,7 +43,9 @@ PM10_KG_PER_M3_CH4_FLARED: float = 0.00024
 
 # Waste is taken as deposited mid-year, so it starts decaying half a year after
 # the start of its deposit year: exp(-k * (years_back - DECAY_DELAY_YEARS)). The
-# monthly engine applies the same offset so the two agree.
+# monthly engine applies the same offset so the two agree. The delay holds back
+# only the decay and its methane: a deposit counts as waste in place from its own
+# year (month in the monthly engine), whole until its decay starts.
 DECAY_DELAY_YEARS: float = 0.5
 
 
@@ -142,8 +144,14 @@ class SWEET:
             ch4_produce[mask] = 0
             ch4_produced[waste] = ch4_produce.sum(axis=0)
 
-            waste_in_place = waste_masses * exp_term
-            waste_in_place[mask] = 0
+            # Waste in place counts a deposit in its own year, whole: the waste is
+            # in the landfill, and only its methane waits out the delay. From the
+            # next year on it decays as the methane above assumes. The methane's
+            # mask once served here too, leaving each year's own deposit out.
+            # decision: methane-potential-by-waste-type
+            in_place_fraction = np.where(mask, 0.0, exp_term)
+            in_place_fraction[years_back_matrix == 0] = 1.0
+            waste_in_place = waste_masses * in_place_fraction
             waste_in_place_total = waste_in_place.sum(axis=0)
 
             # Gas capture and oxidation factor
@@ -333,8 +341,15 @@ class SWEET:
             ch4_matrix = (L0 * waste_input * decay) * (k_emit * dt_emit) * mcf_matrix
             ch4_total = ch4_matrix.sum(axis=1)
 
-            # Vectorized waste in place
-            waste_matrix = waste_input * decay
+            # Vectorized waste in place. A deposit counts from its own month, whole
+            # while its methane waits out the half-year delay above: the waste is in
+            # the landfill and none of it has decayed yet. From then on it decays
+            # exactly as the methane assumes. The methane's mask once served here
+            # too, leaving the newest half year of deposits out of waste in place.
+            # decision: methane-potential-by-waste-type
+            in_place_fraction = np.where(mask_positive_integral, decay, 1.0)
+            in_place_fraction[~mask_valid] = 0
+            waste_matrix = waste_input * in_place_fraction
             wip_total = waste_matrix.sum(axis=1)
 
             # Capture and emissions
