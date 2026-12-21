@@ -95,6 +95,7 @@ Where the code applies a decision, a one-line comment names it:
 | [`site-tool-prefill-defaults`](#site-tool-prefill-defaults) | Inputs | fixed value | low |
 | [`multi-city-site-split`](#multi-city-site-split) | Inputs | fallback | medium |
 | [`site-year-no-sender`](#site-year-no-sender) | Inputs | fallback | low |
+| [`cities-set-site-intake`](#cities-set-site-intake) | Inputs | method choice | medium |
 | [`combustion-reject`](#combustion-reject) | Diversion | fixed value | medium |
 | [`other-treatment-shares-landfilled`](#other-treatment-shares-landfilled) | Diversion | simplification | low |
 | [`diversion-defaults`](#diversion-defaults) | Diversion | fallback | low |
@@ -300,7 +301,7 @@ No waste is deposited before 1970. A site that opened earlier is modelled as ope
 - **Confidence:** medium
 - **Better:** Start each site at its real open year, back to 1950, as the site tool and the advanced DST engines already do.
 - **Value:** `SWEET_python.constants.MODEL_START_YEAR`. The site tool and the advanced DST refuse open years before `constants.MODEL_YEAR_MIN` (1950); neither clamps.
-- **Code:** `SWEET_python/city_params.py` (3 places)
+- **Code:** `SWEET_python/city_params.py` (2 places)
 - **Reviewed:** 2026-10-22
 
 ### `intake-through-close-year`
@@ -368,7 +369,7 @@ A site with no usable opening year opens in 1970 on `ct-site`. The site-tool pre
   - `site-tool`: the prefill's `prefill-2010` or `model-start`; the run takes the year it is given.
 - **Confidence:** low
 - **Better:** One rule on every path, and estimate a site's age from its area or intake.
-- **Code:** `SWEET_python/city_params.py` (2 places)
+- **Code:** `SWEET_python/city_params.py`
 - **Reviewed:** 2026-10-23
 
 ### `site-tool-prefill-defaults`
@@ -394,7 +395,7 @@ A site several cities send waste to is split per city by its waste in tonnes tim
   1. `city-waste`: the city's own yearly waste (`city_waste_tonnes`, SINIR's figure for Brazil), when every city at the site has a positive one.
   2. `population`: the city's latest population, for every city at the site, when any lacks a waste figure. Tonnes and people are never mixed at one site.
 - **Paths:**
-  - `ct-site`: in `City.citysite_estimate_trace` only (`_city_shares_of_site`). The site's total does not change, only its split between cities.
+  - `ct-site`: in `City.citysite_estimate_trace` only (`_city_shares_of_site`), for a site whose rows carry no city tonnes (`cities-set-site-intake`). The site's total does not change, only its split between cities.
 - **Confidence:** medium
 - **Better:** Use each city's waste by year, and its last reported % after its reports rather than its average.
 - **Code:** `SWEET_python/city_params.py`
@@ -411,11 +412,24 @@ A year a shared site takes waste but no linked city reported sending it any is s
   2. `average-shares`: each city's waste times its average % over the years it reported.
   3. `city-size`: each city's waste alone, when no city ever reported sending any.
 - **Paths:**
-  - `ct-site`: in `City.citysite_estimate_trace` only (`_city_shares_of_site`).
+  - `ct-site`: in `City.citysite_estimate_trace` only (`_city_shares_of_site`), for a site whose rows carry no city tonnes (`cities-set-site-intake`).
 - **Confidence:** low
 - **Better:** Reconcile the site's intake with its links: SINIR records no intake at shared sites in those years.
 - **Code:** `SWEET_python/city_params.py`
 - **Reviewed:** 2026-10-27
+
+### `cities-set-site-intake`
+
+A Climate TRACE site whose rows carry the tonnes each linked city sends it, by year, takes the sum of those tonnes as its intake, and each city's share is its own tonnes over that sum.
+
+- **Kind:** method choice
+- **Why:** Brazil's city totals and landfill intakes are separate reports that do not add up. Built from the cities, each city's waste at its sites and each site's intake agree. Hugh Runyan decided it on 2026-12-17.
+- **Paths:**
+  - `ct-site`: `City.citysite_estimate_trace` reads `city_site_tonnes_by_year`; the site's own intake and the split by city size are not used, also for a site with one city. Years outside the site's open and close years take nothing (`site_intake_years`).
+- **Confidence:** medium
+- **Better:** Use the landfills' own reports where they are more complete than their cities', and send the difference to a site we lack rather than dropping either.
+- **Code:** `SWEET_python/city_params.py` (3 places)
+- **Reviewed:** 2026-12-17
 
 ## Diversion
 
