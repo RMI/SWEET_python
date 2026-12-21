@@ -134,9 +134,9 @@ def _sdst(types, gas, open_close=(1990, 2040), mass=50_000.0):
 @pytest.mark.parametrize(
     "types, baseline_capture, scenario_capture, scenario_ox",
     [
-        ((1, 1), 0.45, 0.45, 0.1),   # a controlled dumpsite, unchanged
-        ((2, 1), 0.0, 0.3, 0.1),     # a dumpsite remediated to a controlled dumpsite
-        ((1, 0), 0.45, 0.5, 0.18),   # a controlled dumpsite remediated to a landfill
+        ((1, 1), 0.45, 0.45, 0.095), # a controlled dumpsite, unchanged
+        ((2, 1), 0.0, 0.3, 0.095),   # a dumpsite remediated to a controlled dumpsite
+        ((1, 0), 0.45, 0.5, 0.175),  # a controlled dumpsite remediated to a landfill
         ((2, 2), 0.0, 0.0, 0.0),     # a dumpsite captures nothing, so no capture oxidation
     ],
 )

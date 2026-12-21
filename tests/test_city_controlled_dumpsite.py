@@ -234,7 +234,7 @@ def test_a_city_with_no_controlled_dumpsite_share_gets_nothing_from_it():
 
 
 def test_add_gas_gives_the_controlled_dumpsite_a_controlled_dumps_capture(half_controlled):
-    """45% capture and 0.10 oxidation after the implementation year, nothing before.
+    """45% capture and 0.095 oxidation after the implementation year, nothing before.
     It stays a controlled dumpsite, so its MCF does not move."""
     no_change = _implement(half_controlled).landfills[CONTROLLED_DUMPSITE_LANDFILL]
     added = _implement(half_controlled, add_gas=1).landfills[CONTROLLED_DUMPSITE_LANDFILL]
@@ -242,12 +242,12 @@ def test_add_gas_gives_the_controlled_dumpsite_a_controlled_dumps_capture(half_c
     assert (added.gas_capture_efficiency.loc[_BEFORE] == 0.0).all()
     assert (added.gas_capture_efficiency.loc[_AFTER] == 0.45).all()
     assert (added.oxidation_factor.loc[_BEFORE] == 0.05).all()
-    assert (added.oxidation_factor.loc[_AFTER] == 0.10).all()
+    assert (added.oxidation_factor.loc[_AFTER] == 0.095).all()
     assert (added.mcf == mcf_defaults.MCF_UNCATEGORISED).all()
 
     total, before = added.emissions["total"], no_change.emissions["total"]
     pd.testing.assert_series_equal(total.loc[_BEFORE], before.loc[_BEFORE])
-    factor = ((1 - 0.45) * (1 - 0.10) + 0.45 * (1 - DEFAULT_FLARE_EFFICIENCY)) / (1 - 0.05)
+    factor = ((1 - 0.45) * (1 - 0.095) + 0.45 * (1 - DEFAULT_FLARE_EFFICIENCY)) / (1 - 0.05)
     pd.testing.assert_series_equal(total.loc[_AFTER], before.loc[_AFTER] * factor, rtol=1e-12)
 
 

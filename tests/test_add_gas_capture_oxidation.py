@@ -3,7 +3,7 @@
 
 Bug (fixed): after the implementation year, ``add_gas`` gives the landfill
 without capture 60% gas capture and an oxidation factor of 0.22, and converts the
-dumpsite to a controlled dumpsite with 30% capture and 0.1. It sets
+dumpsite to a controlled dumpsite with 30% capture and 0.095. It sets
 ``skip_ox = True`` so ``Landfill.estimate_emissions`` keeps those oxidation
 factors. The emissions loop at the end of the method overwrote that with
 ``skip_ox = scenario_parameters.sites_method``, which is falsy on this branch, so
@@ -12,7 +12,7 @@ without gas capture: 0.1 for the landfill, 0 for the dumpsite. Gas capture still
 applied; the oxidation never did. A city that landfills everything came out 60%
 below the no-change scenario after the implementation year instead of 65.3%.
 
-0.22 and 0.1 are the values ``Landfill.estimate_emissions`` itself gives a
+0.22 and 0.095 are the values ``Landfill.estimate_emissions`` itself gives a
 landfill and a controlled dumpsite with gas collection (its ``ox_cap`` table, and
 ``defaults_2019.oxidation_factor["with_lfg"]``).
 
@@ -38,7 +38,7 @@ _AFTER = slice(_IMPLEMENT_YEAR + 1, None)
 
 # Each site add_gas converts: (gas capture it adds, oxidation factor before, after).
 _LANDFILL_WITHOUT_CAPTURE = (0.6, 0.1, 0.22)
-_DUMPSITE = (0.3, 0.0, 0.1)
+_DUMPSITE = (0.3, 0.0, 0.095)
 
 
 def _city_with_split(with_capture, without_capture, dumpsite) -> City:

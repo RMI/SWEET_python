@@ -629,17 +629,17 @@ A site's oxidation is its reported value by year, else a default set by its type
 - **Why:** Oxidation is rarely reported, and cover quality tends to follow site type and gas management.
 - **Options, best first:**
   1. `reported`: the reported or user-stated value.
-  2. `type-default`: without capture 0.10, 0.05 and 0 for sanitary, controlled dump and dumpsite. With capture 0.22, 0.10 and 0.
+  2. `type-default`: without capture 0.10, 0.05 and 0 for sanitary, controlled dump and dumpsite. With capture 0.22, 0.095 and 0, the SWEET 5.0 workbook's values.
 - **Paths:**
   - `ct-site`: `reported` by year, else `type-default` chosen by Climate TRACE's capture-system flag.
-  - `site-tool`: a nonzero user value, else `type-default` chosen by an efficiency above 0. A dump upgraded to a landfill with capture gets 0.18; biocover sets a floor.
-  - `adst-site`, `adst-city`: `type-default` chosen by an efficiency above 0, an upgraded dump 0.18, with biocover's floor.
+  - `site-tool`: a nonzero user value, else `type-default` chosen by an efficiency above 0. A dump upgraded to a landfill with capture gets 0.175; biocover sets a floor.
+  - `adst-site`, `adst-city`: `type-default` chosen by an efficiency above 0, an upgraded dump 0.175, with biocover's floor.
   - `city-model`, `city-dst-scenario`, `custom-location`: `type-default`, chosen by disposal bucket.
 - **Confidence:** medium
 - **Better:** Choose the default the same way on every path, and let the city tools use reported values.
-- **Value:** `SWEET_python.oxidation`: `OX_NO_CAPTURE`, `OX_WITH_CAPTURE`, `OX_REMEDIATED_TO_LANDFILL`; Climate TRACE reads them as `defaults_2019.oxidation_factor`
+- **Value:** `SWEET_python.oxidation`: `OX_NO_CAPTURE`, `OX_WITH_CAPTURE`, `OX_REMEDIATED_TO_LANDFILL`; Climate TRACE reads them as `defaults_2019.oxidation_factor`. From the SWEET 5.0 workbook (Default Values, Methane Oxidation in Cover Soils; IPCC 2006, SCS Engineers 2009). Through `sweet/2026.12.4` the controlled dump with capture was 0.10 and the upgraded dump 0.18, rounded from the workbook's 0.095 and 0.175.
 - **Code:** `SWEET_python/city_params.py` (2 places)
-- **Reviewed:** 2026-10-22
+- **Reviewed:** 2026-12-17
 
 ### `gas-capture-efficiency`
 
