@@ -109,15 +109,21 @@ def test_dst_allocation_eligibility_is_the_home_as_plain_sets():
 
 
 # --------------------------------------------------------------------------- #
-# The compost factor gives what its six copies gave, to the bit
+# The compost factor is WARM v16's methane, carried as CO2e at SWEET's GWP
 # --------------------------------------------------------------------------- #
 
+def test_compost_methane_is_warm_v16_exhibit_4_3_at_warms_gwp():
+    # 0.07 and 0.10 MTCO2E per short ton, GWP 25, 1.1023 short tons per tonne.
+    assert defaults_2019.compost_methane_factor(1.0, 0.0) == pytest.approx(0.07 / 25 * 1.1023)
+    assert defaults_2019.compost_methane_factor(0.0, 1.0) == pytest.approx(0.10 / 25 * 1.1023)
+    assert defaults_2019.compost_methane_factor(1.0, 0.0) * 1000 == pytest.approx(3.086, abs=1e-3)
+    assert defaults_2019.compost_methane_factor(0.0, 1.0) * 1000 == pytest.approx(4.409, abs=1e-3)
+
+
 @pytest.mark.parametrize("food,green", [(0.5, 0.1), (0.3, 0.3), (1.0, 0.0), (0.0, 1.0), (0.123, 0.456)])
-def test_compost_factor_is_the_formula_it_replaced(food, green):
-    written_out = (
-        0.0055 * food / (food + green) + 0.0139 * green / (food + green)
-    ) * 1.1023 * 0.7
-    assert defaults_2019.compost_emission_factor(food, green) == written_out
+def test_the_carried_compost_factor_divides_back_to_methane(food, green):
+    carried = defaults_2019.compost_emission_factor(food, green)
+    assert carried / constants.GWP100_CH4 == pytest.approx(defaults_2019.compost_methane_factor(food, green))
 
 
 # --------------------------------------------------------------------------- #
@@ -126,8 +132,6 @@ def test_compost_factor_is_the_formula_it_replaced(food, green):
 
 # Numbers that now live in exactly one place, and the file that place is in.
 _HOMES = {
-    "0.0055": "defaults_2019.py",
-    "0.0139": "defaults_2019.py",
     "1.1023": "constants.py",
     "0.7168": "constants.py",
     "0.22": "oxidation.py",
@@ -155,8 +159,9 @@ def test_no_module_writes_out_a_number_that_has_a_home():
     assert not offenders, "use the named constant:\n" + "\n".join(offenders)
 
 
-def test_no_module_divides_or_multiplies_by_a_literal_28():
-    pattern = re.compile(r"[*/]\s*28\b")
+def test_no_module_divides_or_multiplies_by_a_literal_gwp():
+    # 28 was AR5's GWP; 27 is AR6's, now GWP100_CH4.
+    pattern = re.compile(r"[*/]\s*2[78]\b")
     offenders = [
         f"{path.relative_to(PACKAGE)}:{i}"
         for path in PACKAGE.rglob("*.py")

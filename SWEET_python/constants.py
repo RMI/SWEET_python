@@ -64,10 +64,13 @@ MODEL_YEAR_MIN: int = 1950
 # Units
 # ---------------------------------------------------------------------------
 
-#: Global warming potential of methane over 100 years, IPCC AR5 (2013), without
-#: climate-carbon feedbacks. SWEET's compost factor is in CO2e and is divided by
-#: this to give methane; every DST endpoint reports t CH4.
-GWP100_CH4: int = 28
+#: Global warming potential of biogenic (non-fossil) methane over 100 years, IPCC
+#: AR6 (Forster et al. 2021). The SWEET 5.0 workbook's value ("Assumptions",
+#: Methane (bio)) and the one Climate TRACE publishes with. Every DST endpoint
+#: reports t CH4, so it changes no output: the CO2e SWEET carries internally is
+#: multiplied and divided by this same number. It was AR5's 28 through
+#: sweet/2026.12.4.
+GWP100_CH4: int = 27
 
 #: Density of methane at 0 C and 1 atm, in kg/m3. landfill.py once carried two
 #: values for it -- this and 0.657 in the `doing_fancy_ox` branch, 9.1% apart,

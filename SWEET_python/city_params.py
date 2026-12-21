@@ -5826,7 +5826,7 @@ class City:
         # Two units on purpose, as in the SWEET Excel: mef_compost is already
         # t CO2e per tonne (see advanced_dst_city._mef_compost), mef_anaerobic is
         # t CH4 per tonne and takes the GWP here. sum_landfill_emissions divides
-        # the total by 28, so both come out as methane.
+        # the total by GWP100_CH4, so both come out as methane.
         compost_emissions = parameters.divs_df.compost * parameters.mef_compost
         anaerobic_emissions = (
             parameters.divs_df.anaerobic

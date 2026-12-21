@@ -101,7 +101,7 @@ Where the code applies a decision, a one-line comment names it:
 | [`city-treatment-buckets`](#city-treatment-buckets) | Diversion | method choice | low |
 | [`diversion-eligibility`](#diversion-eligibility) | Diversion | fixed value | medium |
 | [`diversion-rejects`](#diversion-rejects) | Diversion | fixed value | low |
-| [`diversion-emission-factors`](#diversion-emission-factors) | Diversion | fixed value | low |
+| [`diversion-emission-factors`](#diversion-emission-factors) | Diversion | fixed value | medium |
 | [`diversion-split`](#diversion-split) | Diversion | method choice | medium |
 | [`food-waste-prevention`](#food-waste-prevention) | Diversion | method choice | medium |
 | [`mcf-by-type-and-depth`](#mcf-by-type-and-depth) | Decay model | fixed value | medium |
@@ -515,17 +515,17 @@ Part of what is sent to composting or recycling goes back to landfill as its own
 
 ### `diversion-emission-factors`
 
-Composting emits a CO2e factor per tonne of food and green waste, turned into methane with a GWP of 28. Digestion emits 0.26 kg of methane per short ton; recycling and incineration emit none.
+Composting emits 3.09 kg of methane per tonne of food waste and 4.41 per tonne of green waste. Digestion emits 0.26 kg per short ton; recycling and incineration emit none.
 
 - **Kind:** fixed value
-- **Why:** The compost factor comes from EPA WARM via the SWEET spreadsheet. The spreadsheet notes that digestion's leaves out plant leakage.
+- **Why:** The compost factors are current EPA WARM's (v16, 2023), measured at well-managed windrows; digestion's is the SWEET spreadsheet's, which notes it leaves out plant leakage.
 - **Paths:**
-  - `city-model`, `city-dst-scenario`, `custom-location`, `adst-city`: composting and digestion emissions. Everywhere else ×28 and ÷28 cancel.
-- **Confidence:** low
-- **Better:** Use a sourced composting factor; IPCC 2006's 4 kg of methane per tonne is at least ten times SWEET's. Add digestion leakage. GWP 28 is AR5's; Climate TRACE publishes with AR6's.
-- **Value:** `SWEET_python.defaults_2019`: `compost_emission_factor`, `MEF_ANAEROBIC`; `SWEET_python.constants.GWP100_CH4`
+  - `city-model`, `city-dst-scenario`, `custom-location`, `adst-city`: composting and digestion emissions. Elsewhere the GWP multiplies and divides out.
+- **Confidence:** medium
+- **Better:** Add digestion leakage. Let a poorly managed composting site take a higher factor; IPCC 2006's default is 4 kg per tonne, with a range up to 8.
+- **Value:** `SWEET_python.defaults_2019`: `COMPOST_CH4_FOOD`, `COMPOST_CH4_GREEN` (WARM v16 Exhibit 4-3: 0.07 and 0.10 MTCO2E per short ton at WARM's GWP of 25), `MEF_ANAEROBIC`. `SWEET_python.constants.GWP100_CH4` is 27, AR6's biogenic value, as in the SWEET 5.0 workbook and Climate TRACE. Through `sweet/2026.12.4` composting took the workbook's 0.0055 and 0.0139 MTCO2E (about 0.15 and 0.38 kg CH4/t) and GWP was AR5's 28.
 - **Code:** `SWEET_python/city_params.py`, `SWEET_python/defaults_2019.py`
-- **Reviewed:** 2026-10-23
+- **Reviewed:** 2026-12-17
 
 ### `diversion-split`
 

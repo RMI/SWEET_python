@@ -1299,41 +1299,44 @@ OXIDATION_FACTOR = {
 }
 
 # t CH4 per tonne digested (0.26 kg per short ton, EPA WARM AD chapter, 100% food
-# waste, via the SWEET Excel). Methane, unlike the compost factor, which is CO2e.
+# waste, via the SWEET Excel). Methane; the compost factor is carried as CO2e.
 # The Excel notes it leaves out methane leakage from the AD plant itself.
 # decision: diversion-emission-factors
 MEF_ANAEROBIC = 0.26 / 1000 * SHORT_TONS_PER_TONNE
 CH4_TO_CO2E = GWP100_CH4
 GAS_CAPTURE_EFFICIENCY = gas_capture.GAS_CAPTURE_EFFICIENCY
 
-# Fugitive CH4 from composting, in t CO2e per short ton of fresh feedstock (EPA
-# WARM, Composting chapter, after Amlinger et al. 2008), via the SWEET Excel
-# (v4.0.2 and v5.0, Assumptions, "Methane Emission Factor-Composting").
-COMPOST_EF_FOOD = 0.0055
-COMPOST_EF_GREEN = 0.0139
-# The Excel's "30% mass reduction from evaporation losses to produce compost
-# feedstock": the factor applies to the 70% left.
-COMPOST_MASS_AFTER_EVAPORATION = 0.7
+# Fugitive CH4 from composting, in t CH4 per tonne of waste composted: EPA WARM v16
+# (December 2023), Management Practices Chapters, Composting, Exhibit 4-3, after
+# Williams et al. (2019): 0.07 MTCO2E per short ton of food waste and 0.10 of green
+# waste. WARM states CH4 in CO2e at a GWP of 25 (IPCC 2007; WARM v16 Background
+# Chapters, section 1.2), so that is what turns it back into methane.
+# Until 2026-12-17 SWEET took the SWEET Excel's 0.0055 and 0.0139 (an older WARM,
+# after Amlinger et al. 2008) on 70% of the mass, about 0.15 and 0.38 kg CH4/t.
+WARM_GWP100_CH4 = 25
+COMPOST_CH4_FOOD = 0.07 / WARM_GWP100_CH4 * SHORT_TONS_PER_TONNE  # 3.09 kg CH4/t
+COMPOST_CH4_GREEN = 0.10 / WARM_GWP100_CH4 * SHORT_TONS_PER_TONNE  # 4.41 kg CH4/t
+
+
+def compost_methane_factor(food, green):
+    """Methane from composting, in t CH4 per tonne composted.
+
+    The food and green factors weighted by the food/green split. ``food`` and
+    ``green`` are shares (any common scale), as scalars or Series. The caller
+    handles a zero sum.
+    """
+    return (COMPOST_CH4_FOOD * food + COMPOST_CH4_GREEN * green) / (food + green)
 
 
 def compost_emission_factor(food, green):
-    """Compost emission factor, in t CO2e per tonne composted -- not methane.
+    """The compost factor as the DST paths carry it: t CO2e per tonne at ``GWP100_CH4``.
 
-    The food and green factors weighted by the food/green split, converted from
-    per short ton to per tonne, on the mass left after evaporation. Neither
-    multiplier converts methane to CO2e: ``City.estimate_diversion_emissions``
-    adds it without the x28 it gives anaerobic digestion, and
-    ``City.sum_landfill_emissions`` divides the sum by ``GWP100_CH4``. As methane
-    this is about 0.2 kg CH4/t for a typical split, against IPCC 2006's 4 g CH4/kg
-    wet default.
-
-    ``food`` and ``green`` are shares (any common scale), as scalars or Series.
-    The caller handles a zero sum, as each did before this was one function.
+    ``mef_compost`` is kept in CO2e because WasteMAP's cities table stores it under
+    "MEF: Compost" and the city paths read it back. ``City.sum_landfill_emissions``
+    divides diversion emissions by the same ``GWP100_CH4``, so what comes out is
+    ``compost_methane_factor`` exactly.
     """
-    return (
-        COMPOST_EF_FOOD * food / (food + green)
-        + COMPOST_EF_GREEN * green / (food + green)
-    ) * SHORT_TONS_PER_TONNE * COMPOST_MASS_AFTER_EVAPORATION
+    return compost_methane_factor(food, green) * GWP100_CH4
 
 
 LANDFILL_DEFAULT_REGIONS = set(
