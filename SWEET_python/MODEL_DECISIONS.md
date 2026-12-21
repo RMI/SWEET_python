@@ -254,7 +254,6 @@ Waste grows with the country's UN population each year. A city or Climate TRACE 
   - `ct-site`: `un-city-series` when the row carries a city, else the country series Climate TRACE hands in, gaps held at the nearest year, else its rates. An anchor year outside 1970–2050 takes the rates.
 - **Confidence:** medium
 - **Better:** Use one fallback on every path, and a UN city series for every listed city, not two rates for the ones the caller leaves unmatched.
-- **Known problem:** in `site-tool`, a −100% rate holds only the baseline flat; the scenario's waste goes to zero or infinity, because its growth factors skip the zero-rate guard.
 - **Value:** `SWEET_python/pops_yearly.csv`; `city_params`: `UN_LISTED_CITY_MIN_POPULATION`, `PLAUSIBLE_CITY_GROWTH`, `FALLBACK_GROWTH_RATE_HISTORIC`, `FALLBACK_GROWTH_RATE_FUTURE`
 - **Code:** `SWEET_python/class_defs.py`, `SWEET_python/city_params.py`, `SWEET_python/population.py`
 - **Reviewed:** 2026-12-08
