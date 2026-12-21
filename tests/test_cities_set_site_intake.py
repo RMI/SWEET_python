@@ -97,8 +97,13 @@ def test_no_column_means_the_site_keeps_its_own_intake_and_split():
     assert _city_site_tonnes(rows, YEARS) is None
 
 
-def test_a_blank_column_means_the_same():
-    rows = _rows().assign(**{CITY_SITE_TONNES_COLUMN: np.nan})
+#: What a blank cell can read as: missing, or empty text from a CSV read as strings.
+BLANKS = [np.nan, None, "", "   "]
+
+
+@pytest.mark.parametrize("blank", BLANKS)
+def test_a_blank_column_means_the_same(blank):
+    rows = _rows().assign(**{CITY_SITE_TONNES_COLUMN: blank})
     assert _city_site_tonnes(rows, YEARS) is None
 
 
@@ -117,9 +122,10 @@ def test_a_year_missing_from_a_city_is_zero():
     assert tonnes[SMALL].drop(2019).eq(0.0).all()
 
 
-def test_one_city_without_tonnes_beside_one_with_them_is_an_error():
+@pytest.mark.parametrize("blank", BLANKS)
+def test_one_city_without_tonnes_beside_one_with_them_is_an_error(blank):
     rows = _rows()
-    rows.loc[rows.city_id == SMALL, CITY_SITE_TONNES_COLUMN] = np.nan
+    rows.loc[rows.city_id == SMALL, CITY_SITE_TONNES_COLUMN] = blank
     with pytest.raises(ValueError, match="blank for cities"):
         _city_site_tonnes(rows, YEARS)
 

@@ -506,8 +506,13 @@ def site_intake_years(canonical_row, years_range):
 
 
 def _tonnes_by_year(value, years_range):
-    """One city's :data:`CITY_SITE_TONNES_COLUMN` value as a Series over *years_range*; ``None`` if blank."""
+    """One city's :data:`CITY_SITE_TONNES_COLUMN` value as a Series over *years_range*; ``None`` if blank.
+
+    Blank is a missing value or text of nothing but spaces, as a CSV's empty cell reads.
+    """
     if isinstance(value, str):
+        if not value.strip():
+            return None
         value = json.loads(value)
     if not isinstance(value, Mapping):
         return None
