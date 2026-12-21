@@ -641,18 +641,19 @@ Each site or city gets one decay rate from its temperature, rainfall and waste m
 
 ### `methane-potential-by-waste-type`
 
-Each degradable waste type has a fixed methane potential: food 70, green 93, wood 200, paper 186 and textiles 112 m³ per tonne. Emissions start half a year after deposit.
+Each degradable waste type has a fixed methane potential: food 70, green 93, wood 200, paper 186 and textiles 112 m³ per tonne. Emissions start half a year after deposit, but waste in place includes a deposit from arrival.
 
 - **Kind:** fixed value
 - **Why:** These follow IPCC 2006's default carbon contents, with half the carbon decomposing and half the gas being methane.
 - **Paths:**
-  - `city-model`, `city-dst-scenario`, `custom-location`, `site-tool`, `adst-site`, `adst-city`: in the annual engine.
-  - `ct-site`: in the monthly engine.
+  - `city-model`, `city-dst-scenario`, `custom-location`, `site-tool`, `adst-site`, `adst-city`: in the annual engine. Its waste in place counts a deposit whole in its own year. No tool reads that figure.
+  - `ct-site`: in the monthly engine. Its waste in place counts a deposit whole from its own month until the deposit starts to decay. Climate TRACE publishes it as a site's activity.
 - **Confidence:** high
 - **Better:** Use measured degradable carbon where a country or site reports it.
-- **Value:** `SWEET_python.defaults_2019.L_0`
-- **Code:** `SWEET_python/model_v2.py` (2 places)
-- **Reviewed:** 2026-10-22
+- **Value:** `SWEET_python.defaults_2019.L_0`, and the delay `SWEET_python.model_v2.DECAY_DELAY_YEARS`
+- **Code:** `SWEET_python/model_v2.py` (4 places)
+- **Reviewed:** 2026-12-21
+- **Docs:** [the December 2026 changelog](https://github.com/RMI/SWEET_python/blob/main/changelog/2026-12.md) measures the change on Climate TRACE's sites
 
 ### `oxidation`
 
