@@ -25,10 +25,12 @@ live in a list, one dict per landfill:
   the two themselves -- pairing a total scaled on one composition with fractions
   taken from another is the failure mode that pre-shrinking invites.
 * each landfill carries its own type / open-close / gas capture / flaring /
-  biocover. The split of the city's *landfilled* (net-of-diversion) waste across
-  landfills is a top-level time series, ``landfill_split_timeline``:
-  ``{year: [frac per landfill]}`` ordered to match the ``landfills`` list, with
-  each year's fractions summing to ~1.
+  biocover, and its own temperature and precipitation where the caller knows
+  them, so its waste decays at the rate for where it is buried. The split of the
+  city's *landfilled* (net-of-diversion) waste across landfills is a top-level
+  time series, ``landfill_split_timeline``: ``{year: [frac per landfill]}``
+  ordered to match the ``landfills`` list, with each year's fractions summing
+  to ~1.
 * a facility may set ``combusts``: it burns the waste routed to it instead of
   depositing it. It deposits the metal and glass it receives, which don't burn,
   and the reject of the rest, ``City.combustion_reject_rate``,
@@ -131,12 +133,33 @@ class CityLandfillSpec(BaseModel):
     biocover: Optional[Variant[YearlyFloat]] = Field(
         None, description="Biocover oxidation floor per year (a fraction; defaults to 0)."
     )
+    temperature: Optional[float] = Field(
+        None,
+        allow_inf_nan=False,
+        description=(
+            "Average annual temperature where this site is, deg C. With "
+            "`precipitation`, it sets the site's decomposition rate, worked out "
+            "from the city's waste composition and the site's own climate. Omit "
+            "(the default) and the site has the city's temperature."
+        ),
+    )
+    precipitation: Optional[float] = Field(
+        None,
+        ge=0,
+        allow_inf_nan=False,
+        description=(
+            "Average annual precipitation where this site is, mm/year: see "
+            "`temperature`. Omit (the default) and the site has the city's "
+            "precipitation."
+        ),
+    )
     k_override: Optional[Variant[YearlyFloat]] = Field(
         None,
         description=(
             "Decomposition rate k for this site, per year (1/yr, 0 or more). "
             "Applied to every biodegradable component in place of the k the "
-            "model derives from the city's temperature, precipitation and "
+            "model derives from the site's temperature and precipitation (the "
+            "city's, where it states none) and the city's "
             "composition -- the site DST's `ks_overrides`, per landfill. Omit "
             "(the default) to use the derived k, which "
             "`run_advanced_dst_city_defaults` reports."
@@ -1599,24 +1622,40 @@ def _reference_year(implement_year: int, years: pd.Index) -> int:
     return min(max(implement_year, int(years.min())), int(years.max()))
 
 
-def _city_decomposition_rates(
+# decision: decay-rate-from-climate
+def _derived_decomposition_rates(
     request: "AdvancedDSTCityRequest",
     years: pd.Index,
     baseline_fractions: pd.DataFrame,
     scenario_fractions: pd.DataFrame,
-):
-    """The k every site decays at unless it states its own, per variant.
+) -> tuple[tuple, List[tuple]]:
+    """The k the model derives, as ``(baseline, scenario)``: the city's, and each site's.
 
-    Derived once for the city, from its climate and the composition left after
-    food waste prevention, because that is what every site receives.
+    The composition is the city's in both, as left after food waste prevention,
+    because that is what every site receives. The climate is where the waste is
+    buried: a site's own temperature and precipitation, each the city's where the
+    site states none. So a site that states neither decays at the city's k.
     """
     implement_year = int(request.implement_year)
     ref_year = _reference_year(implement_year, years)
-    return common.decomposition_rates(
-        request.temperature, request.precipitation, implement_year, years,
-        common.representative_vector(baseline_fractions, ref_year),
-        common.representative_vector(scenario_fractions, ref_year),
-    )
+    baseline_vector = common.representative_vector(baseline_fractions, ref_year)
+    scenario_vector = common.representative_vector(scenario_fractions, ref_year)
+    by_climate: Dict[tuple[float, float], tuple] = {}
+
+    def rates(temperature: Optional[float], precipitation: Optional[float]) -> tuple:
+        climate = (
+            request.temperature if temperature is None else temperature,
+            request.precipitation if precipitation is None else precipitation,
+        )
+        if climate not in by_climate:
+            by_climate[climate] = common.decomposition_rates(
+                *climate, implement_year, years, baseline_vector, scenario_vector
+            )
+        return by_climate[climate]
+
+    return rates(None, None), [
+        rates(spec.temperature, spec.precipitation) for spec in request.landfills
+    ]
 
 
 def _site_types(spec: CityLandfillSpec) -> tuple[int, int]:
@@ -1716,16 +1755,16 @@ def _override_series(
 
 def _site_decomposition_rates(
     spec: CityLandfillSpec,
-    city_ks: tuple,
+    derived_ks: tuple,
     years: pd.Index,
     implement_year: int,
 ) -> tuple:
-    """A site's (baseline, scenario) k: its own where it states one, else the city's."""
+    """A site's (baseline, scenario) k: the one it states, else the one derived for it."""
     override = _override_series(
         spec.k_override, years, implement_year, field="k_override", upper=None
     )
     if override is None:
-        return city_ks
+        return derived_ks
     k_base, k_scen = override
     return (
         common.uniform_decomposition_rates(k_base),
@@ -1742,10 +1781,10 @@ def run_advanced_dst_city_defaults(
     in request order, with the request's ``other_landfills`` last when it has
     them, each ``{"k", "oxidation", "gas_capture_efficiency"}`` indexed by year:
 
-    * ``k`` -- the decomposition rate (1/yr) derived from the city's
-      temperature, precipitation and composition after food waste prevention.
-      Every biodegradable component decays at this one rate, and every site in
-      the city shares it, because they all receive the city's waste.
+    * ``k`` -- the decomposition rate (1/yr) derived from the site's temperature
+      and precipitation (the city's, where it states none) and the city's
+      composition after food waste prevention. Every biodegradable component
+      decays at this one rate.
     * ``oxidation`` -- the factor looked up from the site's type and whether it
       captures gas, raised to the ``biocover`` floor in the years the request
       has one. That is exactly the number a year of ``oxidation_override``
@@ -1782,12 +1821,12 @@ def run_advanced_dst_city_defaults(
     scenario_fractions, _ = _prevent_food_waste(
         scenario_fractions, scenario_total, prevented_scenario
     )
-    ks_baseline, ks_scenario = _city_decomposition_rates(
+    _, site_ks = _derived_decomposition_rates(
         request, years, baseline_fractions, scenario_fractions
     )
 
     result: Dict[str, List[Dict[str, pd.Series]]] = {"baseline": [], "scenario": []}
-    for spec in request.landfills:
+    for spec, (ks_baseline, ks_scenario) in zip(request.landfills, site_ks):
         base_type, scen_type = _site_types(spec)
         gas_base, gas_scen = _gas_capture(spec, years, implement_year)
         default_gas_base, default_gas_scen = _gas_capture_defaults(
@@ -2282,10 +2321,10 @@ def run_advanced_dst_city(
         "scenario": site_inflow.residual_composition(net_masses["scenario"], scenario_fractions),
     }
 
-    # --- City-wide decomposition rates + compost emission factors ---
+    # --- Decomposition rates (the city's and each site's) + compost emission factors ---
     # A site that states its own k decays at that instead; see the landfill loop.
     ref_year = _reference_year(implement_year, years)
-    ks_baseline, ks_scenario = _city_decomposition_rates(
+    (ks_baseline, ks_scenario), site_ks = _derived_decomposition_rates(
         request, years, baseline_fractions, scenario_fractions
     )
     mef_baseline = _mef_compost(baseline_fractions, ref_year)
@@ -2420,7 +2459,7 @@ def run_advanced_dst_city(
         baseline_ox.append(ox_base)
         scenario_ox.append(ox_scen)
         ks_site_base, ks_site_scen = _site_decomposition_rates(
-            spec, (ks_baseline, ks_scenario), years, implement_year
+            spec, site_ks[index], years, implement_year
         )
 
         # Net-of-diversion city waste, scaled to this landfill's per-year share.
