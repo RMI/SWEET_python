@@ -246,17 +246,22 @@ class CityLandfillSpec(BaseModel):
             "factor is this over what the baseline's city stream at the site "
             "emits that year. Every methane figure at the site is multiplied by "
             "it, in both variants: what the city's waste and other waste make, "
-            "capture and emit. So the baseline matches the run, and a scenario is "
-            "the run moved by as much as the scenario moves the model, as "
-            "Climate TRACE's satellite step scales a site. In a year where the "
+            "capture and emit. So the baseline's landfill methane matches the "
+            "run, and a scenario is the run moved by as much as the scenario "
+            "moves the model, as Climate TRACE's satellite step scales a site. "
+            "Methane from composting and digestion is not a landfill's: it is "
+            "added to the city's total as modelled. In a year where the "
             "baseline has no methane at the site and this has some, the nearest "
             "later year with methane is scaled to it instead (the nearest earlier "
             "one if there is none later). This is the first year of a site's "
             "waste, which emits in its first year in a monthly model and not in "
             "this yearly one. A year missing from the map takes the factor of "
             "the latest earlier year in it (the first one before any). A year "
-            "outside the site's model years is not met. Omit (the default) to "
-            "leave the site as modelled."
+            "outside the site's model years is not met. Nor is a site whose "
+            "baseline has no methane in any year, such as one sent none of the "
+            "city's waste: there is nothing to scale, so it stays at zero, and "
+            "its `modelled_baseline_methane` in the response is zero every year. "
+            "Omit (the default) to leave the site as modelled."
         ),
     )
 
@@ -1933,7 +1938,10 @@ def _published_calibration(
     """The factors that bring methane *modelled* to *published*, by year.
 
     *modelled* is tons by model year (``_modelled_baseline``). ``None`` when it has
-    no methane in any year, so there is nothing to scale.
+    no methane in any year: there is nothing to scale, so the site stays at zero even
+    where *published* has some. That is not refused, because one such site would stop
+    the whole city from running. The caller sees it in the response, where the site's
+    ``modelled_baseline_methane`` is zero every year.
     """
     if modelled is None:
         return None

@@ -435,7 +435,7 @@ A site with a stated total takes no more of the city's waste than the total leav
 
 ### `adst-baseline-matches-published-methane`
 
-A city ADST site given a published run's methane is scaled to it each year, in both variants, so the baseline is the run and a scenario moves it as the model moves.
+A city ADST site given a published run's methane is scaled to it each year, in both variants, so the baseline's landfill methane is the run's and a scenario moves it as the model moves.
 
 - **Kind:** method choice
 - **Why:** WasteMAP opens a city Climate TRACE models from the run's numbers. Re-modelling it with the tool's own parameters gave a different baseline from the map's.

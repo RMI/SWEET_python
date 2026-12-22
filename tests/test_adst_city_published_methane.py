@@ -7,12 +7,14 @@ so its baseline would differ from the run. ``published_methane`` scales each sit
 methane to the run, year by year, and scales the scenario by the same factors, as
 Climate TRACE's satellite step scales a site. These tests pin that:
 
-* the baseline's methane at each site, and so the city's total, is the run's;
+* the baseline's methane at each site, and so the city's landfill total, is the run's;
+* composting methane is added to that total as modelled;
 * a scenario moves each site by as much as it moves the model there;
 * every methane figure at the site moves together: the budget still adds up, other
   waste at the site and the committed emissions are scaled by the same factors;
 * the first year of a site's waste, which this yearly model gives no methane, still
   gets the run's;
+* a site the model gives no methane at all stays at zero, and the response shows it;
 * without the field nothing changes, and a negative value is refused;
 * other landfills can be held too, to what the run publishes for the city's waste
   no listed landfill takes (for Climate TRACE, its methane at no known site).
@@ -57,8 +59,9 @@ def _landfill(site_type, *, gas=0.0, scenario_gas=None, published=None, accepted
     return spec
 
 
-def _request(landfills) -> AdvancedDSTCityRequest:
-    share = 1.0 / len(landfills)
+def _request(landfills, *, shares=None, compost=None) -> AdvancedDSTCityRequest:
+    shares = shares or [1.0 / len(landfills)] * len(landfills)
+    diversion = None if compost is None else {"compost": _constant(compost)}
     mass = _constant(TOTAL_WASTE)
     return AdvancedDSTCityRequest(
         city_name="Publishedville",
@@ -69,15 +72,19 @@ def _request(landfills) -> AdvancedDSTCityRequest:
         waste_fractions={"baseline": _constant(FRACTIONS), "scenario": _constant(FRACTIONS)},
         landfills=landfills,
         landfill_split_timeline={
-            "baseline": _constant([share] * len(landfills)),
-            "scenario": _constant([share] * len(landfills)),
+            "baseline": _constant(shares),
+            "scenario": _constant(shares),
         },
+        diversion_fractions=(
+            None if diversion is None else {"baseline": diversion, "scenario": diversion}
+        ),
         country="USA",
     )
 
 
-def _run(landfills, **kwargs):
-    return run_advanced_dst_city(_request(landfills), with_site_emissions=True, **kwargs)
+def _run(landfills, *, shares=None, compost=None, **kwargs):
+    request = _request(landfills, shares=shares, compost=compost)
+    return run_advanced_dst_city(request, with_site_emissions=True, **kwargs)
 
 
 def _city_at(result, half, index) -> pd.Series:
@@ -138,6 +145,21 @@ def test_the_city_total_is_the_published_methane_summed(held):
     total = result["baseline"]["total"]
     expected = sum(pd.Series(target) for target in published).reindex(total.index, fill_value=0.0)
     np.testing.assert_allclose(total.to_numpy(), expected.to_numpy(), rtol=1e-12, atol=1e-9)
+
+
+def test_composting_methane_is_added_to_the_published_landfill_total(held):
+    """The run's figures are its landfills', so the city's total is them plus composting."""
+    _result, published = held
+    sites = [_landfill(LANDFILL, published=published[0]), _landfill(OPEN_DUMP, published=published[1])]
+    result = _run(sites, compost=0.1, with_methane_budget=True)
+    total = result["baseline"]["total"]
+    landfills = sum(pd.Series(target) for target in published).reindex(total.index, fill_value=0.0)
+    budget = result["methane_budget"]["baseline"]
+    assert (budget.diversion > 0).all()
+    np.testing.assert_allclose(budget.emitted.to_numpy(), landfills.to_numpy(), rtol=1e-12, atol=1e-9)
+    np.testing.assert_allclose(
+        total.to_numpy(), (landfills + budget.diversion).to_numpy(), rtol=1e-12, atol=1e-9
+    )
 
 
 # --------------------------------------------------------------------- the scenario
@@ -246,6 +268,18 @@ def test_the_first_year_of_waste_still_gets_the_published_methane():
         (shape.loc[2001] / shape.loc[2001].sum()).to_numpy(),
         rtol=1e-9,
     )
+
+
+def test_a_site_the_model_gives_no_methane_stays_at_zero_and_the_response_shows_it(plain):
+    """A site sent none of the city's waste has nothing to scale. The rest still match."""
+    first = _published_like(_city_at(plain, "baseline", 0), 1.3)
+    sites = [_landfill(LANDFILL, published=first), _landfill(OPEN_DUMP, published=_constant(5.0))]
+    result = _run(sites, shares=[1.0, 0.0])
+    np.testing.assert_allclose(
+        _city_at(result, "baseline", 0).to_numpy(), list(first.values()), rtol=1e-12, atol=1e-12
+    )
+    assert (_city_at(result, "baseline", 1) == 0).all()
+    assert (result["modelled_baseline_methane"][1] == 0).all()
 
 
 def test_a_site_the_run_gives_no_methane_has_none():
