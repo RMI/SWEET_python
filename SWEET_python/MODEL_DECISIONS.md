@@ -613,13 +613,13 @@ Each site or city gets one decay rate from its temperature, rainfall and waste m
   - `city-dst-scenario`: keeps the baseline's rate, even when the scenario changes the mix.
   - `ct-site`: the waste mix in 2000.
   - `adst-site`: the mix at the implement year, the scenario's own after it. A typed `k_override` replaces the rate and is not floored.
-  - `adst-city`: one city-wide rate from the mix at the implement year, for every landfill.
+  - `adst-city`: a rate for each landfill, from its own temperature and rainfall (the city's, where it states none) and the city's mix at the implement year. A typed `k_override` replaces it and is not floored.
   - `site-tool`: takes the caller's rate, not floored; its prefill computes one from the mix in 2000.
 - **Confidence:** medium
 - **Better:** Use a separate rate for each waste type, as the IPCC model does, and one rule for which year's mix to use.
 - **Value:** `SWEET_python.singapore_k.singapore_k`: `K_MIN_PER_YEAR`, `MOISTURE_FACTOR_BANDS`, `LANDFILL_T_OPT_C`
-- **Code:** `SWEET_python/singapore_k/singapore_k.py`
-- **Reviewed:** 2026-10-22
+- **Code:** `SWEET_python/singapore_k/singapore_k.py`, `SWEET_python/advanced_dst_city.py`
+- **Reviewed:** 2026-12-22
 
 ### `methane-potential-by-waste-type`
 
